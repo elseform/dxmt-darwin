@@ -59,7 +59,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   void
   CommandBufferWaitingThread() {
     env::setThreadName("dxmt-cmdbuf-waiting-thread");
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#endif
 
     uint64_t internal_seq = 1;
     for (;;) {

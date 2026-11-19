@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace dxmt {
 
@@ -14,6 +15,10 @@ public:
   void scheduleNextFrameCapture(uint64_t next = 0);
   bool shouldCaptureNextFrame();
 
+  /* Metal capture requested for this process (MTL_CAPTURE_ENABLED=1 and
+     DXMT_CAPTURE_EXECUTABLE matches); also gates debug labels */
+  static bool enabled();
+
   CaptureState();
 
 private:
@@ -26,6 +31,9 @@ private:
   State state = State::Freezed;
   uint64_t next_capture_frame = 0;
   bool capture_key_pressed_ = false;
+#ifdef __APPLE__
+  std::string capture_trigger_file_;
+#endif
 };
 
 } // namespace dxmt

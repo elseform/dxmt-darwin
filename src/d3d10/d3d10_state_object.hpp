@@ -2,7 +2,7 @@
 
 #include "d3d10_util.hpp"
 
-class ID3D11Buffer;
+struct ID3D11Buffer;
 
 namespace dxmt {
 
