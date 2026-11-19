@@ -18,8 +18,10 @@
  */
 
 #include "dxmt_command_queue.hpp"
+#include "dxmt_texture_upload.hpp"
 #include "Metal.hpp"
 #include "dxmt_statistics.hpp"
+#include "dxmt_memstats.hpp"
 #include "util_env.hpp"
 #include "util_win32_compat.h"
 #include <atomic>
@@ -39,7 +41,11 @@ CommandQueue::CommandQueue(WMT::Device device) :
     device(device),
     commandQueue(device.newCommandQueue(kCommandChunkCount)),
     shared_event_listener(SharedEventListener_create()),
-    event_listener_thread([this]() { SharedEventListener_start(this->shared_event_listener); }),
+    event_listener_thread([this]() {
+      if (darwinThreadPriorityEnabled(DarwinPriorityRole::EventListener))
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+      SharedEventListener_start(this->shared_event_listener);
+    }),
     staging_allocator({
         device, WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
                     WMTResourceStorageModeManaged, false
@@ -152,13 +158,45 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
   }
   }
 
+  bool temporal_capture_started = false;
+  std::string temporal_capture_path;
+  if (chunk.capture_temporal) {
+    WMTCaptureInfo info;
+    info.capture_object = device;
+    info.destination = WMTCaptureDestinationGPUTraceDocument;
+    auto directory = env::getEnvVar("DXMT_CAPTURE_OUTPUT_DIR");
+    if (!directory.empty() && directory.back() != '/') directory += '/';
+    temporal_capture_path = env::getUnixPath(directory + env::getExeBaseName() + "_temporal_F." +
+        std::to_string(chunk.frame_) + "_C." + std::to_string(seq) + ".gputrace");
+    info.output_url.set(temporal_capture_path.c_str());
+    temporal_capture_started = WMT::CaptureManager::sharedCaptureManager().startCapture(info);
+    if (temporal_capture_started)
+      WARN("Temporal capture START frame=", chunk.frame_, " chunk=", seq, " path=", temporal_capture_path);
+    else
+      ERR("Temporal capture FAILED frame=", chunk.frame_, " chunk=", seq, " path=", temporal_capture_path);
+  }
+
   auto cmdbuf = commandQueue.commandBuffer();
+  static const bool diagnostics = env::getEnvVar("DXMT_GPU_DIAGNOSTICS") == "1";
+  if (diagnostics) {
+    auto label = str::format("DXMT render frame=", chunk.frame_, " chunk=", seq,
+                             " initializerWait=", chunk.resource_initializer_event_id);
+    cmdbuf.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+  }
   chunk.attached_cmdbuf = cmdbuf;
   if (chunk.resource_initializer_event_id) {
+    texture_upload::count(texture_upload::Metric::RenderDependency);
+    if (texture_upload::diagnostics())
+      WARN("Texture upload dependency frame=", chunk.frame_, " chunk=", seq,
+           " initializer_seq=", chunk.resource_initializer_event_id, " monotonic_ns=", texture_upload::timestamp());
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
   cmdbuf.commit();
+  if (temporal_capture_started) {
+    WMT::CaptureManager::sharedCaptureManager().stopCapture();
+    WARN("Temporal capture STOP frame=", chunk.frame_, " chunk=", seq, " path=", temporal_capture_path);
+  }
 
   ready_for_commit.fetch_add(1, std::memory_order_release);
   ready_for_commit.notify_one();
@@ -168,7 +206,8 @@ uint32_t
 CommandQueue::EncodingThread() {
 #if ASYNC_ENCODING
   env::setThreadName("dxmt-encode-thread");
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  if (darwinThreadPriorityEnabled(DarwinPriorityRole::Encode))
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
     ready_for_encode.wait(internal_seq, std::memory_order_acquire);
@@ -187,7 +226,8 @@ CommandQueue::EncodingThread() {
 uint32_t
 CommandQueue::WaitForFinishThread() {
   env::setThreadName("dxmt-finish-thread");
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  if (darwinThreadPriorityEnabled(DarwinPriorityRole::Finish))
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
   uint64_t internal_seq = 1;
   while (!stopped.load()) {
     ready_for_commit.wait(internal_seq, std::memory_order_acquire);
@@ -199,6 +239,11 @@ CommandQueue::WaitForFinishThread() {
     }
     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+    } else {
+      uint64_t gpu_start = chunk.attached_cmdbuf.gpuStartTime();
+      uint64_t gpu_end = chunk.attached_cmdbuf.gpuEndTime();
+      if (gpu_end > gpu_start)
+        statistics.at(chunk.frame_).gpu_time_ns += gpu_end - gpu_start;
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
       for (auto &log : logs.elements()) {
@@ -207,7 +252,7 @@ CommandQueue::WaitForFinishThread() {
     }
 
     if (chunk.signal_frame_latency_fence_ != ~0ull)
-      frame_latency_fence_.signal(chunk.signal_frame_latency_fence_);
+      frame_latency_fence_->signal(chunk.signal_frame_latency_fence_);
 
     chunk.reset();
     cpu_coherent.signal(internal_seq);
@@ -222,6 +267,24 @@ CommandQueue::WaitForFinishThread() {
   }
   TRACE("finishing thread gracefully terminates");
   return 0;
+}
+
+void
+CommandQueue::LogMemoryStats() {
+  if (texture_upload::report(frame_count)) initializer.logUploadPool(frame_count);
+  if (Logger::logLevel() > LogLevel::Debug)
+    return;
+  static clock::time_point last{};
+  auto now = clock::now();
+  if (now - last < std::chrono::seconds(5))
+    return;
+  last = now;
+  DEBUG(
+      "Memory: Metal allocated ", device.currentAllocatedSize() >> 20, " MB; buffer allocations ",
+      memstats::buffer_count.load(), " / ", memstats::buffer_bytes.load() >> 20, " MB; idle rename copies ",
+      memstats::idle_rename_count.load(), " / ", memstats::idle_rename_bytes.load() >> 20, " MB; staging blocks ",
+      memstats::staging_block_count.load(), " / ", memstats::staging_block_bytes.load() >> 20, " MB"
+  );
 }
 
 void CommandQueue::Retain(uint64_t seq, Allocation* allocation) {

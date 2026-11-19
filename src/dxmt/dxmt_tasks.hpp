@@ -18,6 +18,10 @@ template <typename Task> class task_scheduler {
 public:
   void submit(Task task);
 
+  void wait_idle() {
+    std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+    worker_cond_.wait(lock, [this] { return pending_ == 0; });
+  }
   task_scheduler();
   ~task_scheduler();
 
@@ -41,6 +45,7 @@ private:
 
   std::atomic_bool destroyed = false;
   std::atomic_uint64_t running = 0;
+  uint64_t pending_ = 0;
   uint64_t threads;
   uint64_t max_threads;
 };
@@ -56,7 +61,12 @@ template <typename Task> task_scheduler<Task>::task_scheduler() {
 }
 
 template <typename Task> task_scheduler<Task>::~task_scheduler() {
-  destroyed.store(true);
+  {
+    // Set under the workers' mutex so a worker between its wait predicate and
+    // the sleep cannot miss the notification and leave join() waiting forever.
+    std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+    destroyed.store(true);
+  }
   worker_cond_.notify_all();
 
   for (auto &worker : workers_) {
@@ -72,7 +82,9 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
+#ifdef _WIN32
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#endif
   while (!destroyed.load()) {
     Task task;
     {
@@ -109,6 +121,7 @@ task_scheduler<Task>::worker_func() {
         }
         {
           std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+          --pending_;
           for (auto &task : continuation_buffer) {
             task_continuation_queue_.push(task);
           }
@@ -134,6 +147,7 @@ void
 task_scheduler<Task>::submit(Task task) {
   std::unique_lock<dxmt::mutex> lock(worker_mutex_);
   task_queue_.push(task);
+  ++pending_;
 
   if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
     workers_.emplace_back([this]() { worker_func(); });

@@ -17,10 +17,12 @@
  */
 
 #include "Metal.hpp"
+#include "d3d11_pipeline_store.hpp"
 #include "airconv_public.h"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "log/log.hpp"
+#include "dxmt_compile_counters.hpp"
 
 namespace dxmt {
 
@@ -54,7 +56,9 @@ public:
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
           depth_stencil_format == WMTPixelFormatInvalid,
-          unorm_output_reg_mask});
+          unorm_output_reg_mask,
+          UnwrittenPixelInputs(pDesc->GeometryShader->reflection(),
+                               pDesc->PixelShader->reflection())});
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
       PixelShader = nullptr;
@@ -63,7 +67,12 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (!ready_.load(std::memory_order_acquire)) {
+      auto t0 = clock::now();
+      ready_.wait(false, std::memory_order_acquire);
+      g_compile_counters.pso_waits++;
+      g_compile_counters.pso_wait_ns += compile_ns_since(t0);
+    }
     *pPipeline = {state_mesh_};
   }
 
@@ -131,7 +140,13 @@ public:
 
     info.raster_sample_count = SampleCount;
 
-    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    auto pso_t0 = clock::now();
+
+    state_mesh_ = device_->GetPipelineStore().create(device_->GetMTLDevice(), info, err);
+
+    g_compile_counters.pso_compiled++;
+
+    g_compile_counters.pso_compile_ns += compile_ns_since(pso_t0);
 
     if (state_mesh_ == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
@@ -143,7 +158,8 @@ public:
   bool GetIsDone() { return ready_; }
 
   void SetIsDone(bool state) {
-    ready_.store(state);
+    if (completion) completion(state_mesh_ != nullptr);
+    ready_.store(state, std::memory_order_release);
     ready_.notify_all();
   }
 

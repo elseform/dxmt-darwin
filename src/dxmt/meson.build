@@ -8,6 +8,7 @@ dxmt_src = [
   'dxmt_device.cpp',
   'dxmt_buffer.cpp',
   'dxmt_texture.cpp',
+  'dxmt_texture_upload.cpp',
   'dxmt_context.cpp',
   'dxmt_dynamic.cpp',
   'dxmt_staging.cpp',
@@ -23,6 +24,8 @@ dxmt_src = [
   'dxmt_counter.cpp',
   'dxmt_fence.cpp',
   'dxmt_keyed_mutex.cpp',
+  'dxmt_perf.cpp',
+  'dxmt_stats_log.cpp',
 ]
 
 dxmt_shaders = [

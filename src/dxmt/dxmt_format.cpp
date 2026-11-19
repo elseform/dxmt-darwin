@@ -561,8 +561,11 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     break;
   }
   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: {
+    // Packed staging layout. A plain blit cannot read Depth32Float_Stencil8.
     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER;
+    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
+                       MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
+    description.BytesPerTexel = 8;
     description.PlanarCount = 2;
     break;
   }
@@ -716,8 +719,11 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
     break;
   }
   case DXGI_FORMAT_D24_UNORM_S8_UINT: {
-    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER | MTL_DXGI_FORMAT_EMULATED_D24;
+    // Packed staging layout, same readback as R24G8_TYPELESS. The swapchain depth uses this format.
+    description.Flag = MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER |
+                       MTL_DXGI_FORMAT_EMULATED_D24 | MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL;
     description.PixelFormat = WMTPixelFormatDepth32Float_Stencil8;
+    description.BytesPerTexel = 4;
     description.PlanarCount = 2;
     break;
   }

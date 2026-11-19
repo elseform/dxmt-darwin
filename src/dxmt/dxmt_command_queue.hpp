@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "dxmt_compile_counters.hpp"
 #include "Metal.hpp"
 #include "dxmt_allocation.hpp"
 #include "dxmt_capture.hpp"
@@ -27,9 +28,11 @@
 #include "dxmt_context.hpp"
 #include "dxmt_counter.hpp"
 #include "dxmt_occlusion_query.hpp"
+#include "dxmt_perf.hpp"
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_statistics.hpp"
+#include "dxmt_stats_log.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_cpu_fence.hpp"
@@ -128,6 +131,7 @@ public:
   uint64_t signal_frame_latency_fence_;
   QueryReadbacks readback;
   uint64_t resource_initializer_event_id;
+  bool capture_temporal = false;
 
 private:
   CommandQueue *queue;
@@ -143,6 +147,7 @@ public:
 
   void
   reset() noexcept {
+    capture_temporal = false;
     signal_frame_latency_fence_ = ~0ull;
     readback = {};
     list_enc.reset();
@@ -164,7 +169,7 @@ private:
   std::atomic_uint64_t ready_for_commit = 1;
   std::atomic_uint64_t chunk_ongoing = 0;
   CpuFence cpu_coherent;
-  CpuFence frame_latency_fence_;
+  std::shared_ptr<dxmt::FrameLatencyFence> frame_latency_fence_ = std::make_shared<dxmt::FrameLatencyFence>();
   std::atomic_bool stopped;
 
   std::array<CommandChunk, kCommandChunkCount> chunks;
@@ -192,6 +197,7 @@ private:
   RingBumpState<HostBufferBlockAllocator, kCommandChunkCPUHeapSize, dxmt::null_mutex> cpu_command_allocator;
   RingBumpState<HostBufferBlockAllocator, 0x1000 /* 4kB */> reftracker_storage_allocator;
   CaptureState capture_state;
+  StatsLog stats_log_;
 
 public:
   InternalCommandLibrary cmd_library;
@@ -258,21 +264,44 @@ public:
   }
 
   void
-  PresentBoundary() {
+  PresentBoundary(bool frame_generation = false) {
+    auto &ending = statistics.at(frame_count);
+    ending.present_time = clock::now();
+    ending.perf_flags = perfFlags();
+    auto &cc = g_compile_counters;
+    ending.pso_waits = cc.pso_waits.exchange(0);
+    ending.pso_wait_ns = cc.pso_wait_ns.exchange(0);
+    ending.pso_compiled = cc.pso_compiled.exchange(0);
+    ending.pso_compile_ns = cc.pso_compile_ns.exchange(0);
+    ending.shader_compiled = cc.shader_compiled.exchange(0);
+    ending.shader_cache_hits = cc.shader_cache_hits.exchange(0);
+    ending.shader_compile_ns = cc.shader_compile_ns.exchange(0);
     statistics.compute(frame_count);
     frame_count++;
     statistics.at(frame_count).reset();
     // After present N-th frame (N starts from 1), wait for (N - max_latency)-th frame to finish rendering 
-    if (likely(frame_count > max_latency_)) {
+    // FG owns three presentation entries beyond GPU completion. Leave room for
+    // the next admission using this same producer wait, rather than adding a
+    // second display wait or repeatedly overflowing into ordinary presentation.
+    const auto latency = frame_generation ? std::min(max_latency_, 2u) : max_latency_;
+    if (likely(frame_count > latency)) {
       auto t0 = clock::now();
-      frame_latency_fence_.wait(frame_count - max_latency_);
+      frame_latency_fence_->wait(frame_count - latency);
       auto t1 = clock::now();
       statistics.at(frame_count).present_latency_interval += (t1 - t0);
     }
-    statistics.at(frame_count).latency = max_latency_;
+    statistics.at(frame_count).latency = latency;
+    LogMemoryStats();
+    stats_log_.onPresent(statistics, frame_count, max_latency_);
   }
 
+  /* At DXMT_LOG_LEVEL=debug: every 5 s, log Metal-allocated bytes next to DXMT's buffer, rename-pool and
+     staging-block bytes. */
+  void LogMemoryStats();
+
   uint32_t GetMaxLatency() { return max_latency_; }
+
+  std::shared_ptr<dxmt::FrameLatencyFence> FrameLatencyFence() { return frame_latency_fence_; }
 
   void SetMaxLatency(uint32_t value) { max_latency_ = value; };
 

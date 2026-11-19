@@ -23,6 +23,7 @@
 #include "dxmt_format.hpp"
 #include "dxmt_occlusion_query.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_perf.hpp"
 #include "wsi_platform.hpp"
 #include <cstdint>
 #include <cfloat>
@@ -40,16 +41,20 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
     tile_barrier_cmd(device, lib, *this),
     timestamp_state_(device),
     queue_(queue) {
+  // Empty sampler slots behave as D3D11's default sampler state: trilinear,
+  // clamp, the full LOD range, opaque white border. Shaders that sample
+  // through an unbound sampler (Atmospherics' hmodel.h reads the env cubes
+  // through smp_base, which the combine pass never binds) rely on it.
   dummy_sampler_info_.support_argument_buffers = true;
-  dummy_sampler_info_.border_color = WMTSamplerBorderColorTransparentBlack;
+  dummy_sampler_info_.border_color = WMTSamplerBorderColorOpaqueWhite;
   dummy_sampler_info_.compare_function = WMTCompareFunctionNever;
   dummy_sampler_info_.normalized_coords = true;
   dummy_sampler_info_.r_address_mode = WMTSamplerAddressModeClampToEdge;
   dummy_sampler_info_.s_address_mode = WMTSamplerAddressModeClampToEdge;
   dummy_sampler_info_.t_address_mode = WMTSamplerAddressModeClampToEdge;
-  dummy_sampler_info_.min_filter = WMTSamplerMinMagFilterNearest;
-  dummy_sampler_info_.mag_filter = WMTSamplerMinMagFilterNearest;
-  dummy_sampler_info_.mip_filter = WMTSamplerMipFilterNotMipmapped;
+  dummy_sampler_info_.min_filter = WMTSamplerMinMagFilterLinear;
+  dummy_sampler_info_.mag_filter = WMTSamplerMinMagFilterLinear;
+  dummy_sampler_info_.mip_filter = WMTSamplerMipFilterLinear;
   dummy_sampler_info_.lod_min_clamp = 0.0f;
   dummy_sampler_info_.lod_max_clamp = FLT_MAX;
   dummy_sampler_info_.max_anisotroy = 1;
@@ -530,7 +535,11 @@ ArgumentEncodingContext::resolveTexture(
 };
 
 void
-ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata) {
+ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata
+#ifdef __APPLE__
+  , std::shared_ptr<FrameGenerationPresent> pair
+#endif
+) {
   assert(!encoder_current);
   auto encoder_info = allocate<PresentData>();
   encoder_info->type = EncoderType::Present;
@@ -543,6 +552,15 @@ ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter,
 
   encoder_current = encoder_info;
   encoder_info->backbuffer = access(texture, texture->fullView, ResourceAccess::Read).texture;
+#ifdef __APPLE__
+  encoder_info->pair = std::move(pair);
+  if (encoder_info->pair) {
+    for (size_t i = 0; i < 2; ++i) if (encoder_info->pair->textures[i])
+      encoder_info->pair->snapshots[i] = access(encoder_info->pair->textures[i],
+        encoder_info->pair->textures[i]->fullView, ResourceAccess::Read).texture;
+    encoder_info->backbuffer = encoder_info->pair->snapshots[0];
+  }
+#endif
   endPass();
 }
 
@@ -565,7 +583,8 @@ ArgumentEncodingContext::upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc
 void
 ArgumentEncodingContext::upscaleTemporal(
     Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
-    Rc<Texture> &exposure, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
+    Rc<Texture> &exposure, Rc<Texture> &reactive_mask, Rc<TemporalScaler> &scaler,
+    const WMTFXTemporalScalerProps &props, Rc<Texture> *depth_crop_src, WMTOrigin depth_crop_origin
 ) {
   assert(!encoder_current);
   auto encoder_info = allocate<TemporalUpscaleData>();
@@ -578,11 +597,36 @@ ArgumentEncodingContext::upscaleTemporal(
 
   encoder_current = encoder_info;
   encoder_info->input = access(input, input->fullView, ResourceAccess::Read).texture;
-  encoder_info->depth = access(depth, depth->fullView, ResourceAccess::Read).texture;
+  if (depth_crop_src) {
+    // Depth is display-res while color/motion are render-res: crop the render-res
+    // region out of it before MetalFX reads it. Recorded here as a single blit
+    // command replayed into the begin-scaler encoder below (dxmt_context.cpp's
+    // TemporalUpscale case), instead of a standalone blit pass, so this doesn't
+    // add an extra encoder switch on top of what MetalFX already needs per frame.
+    encoder_info->depth_crop_src = access(*depth_crop_src, (*depth_crop_src)->fullView, ResourceAccess::Read).texture;
+    encoder_info->depth = access(depth, depth->fullView, ResourceAccess::Write).texture;
+    auto &cmd = encoder_info->depth_crop_cmd;
+    cmd.type = WMTBlitCommandCopyFromTextureToTexture;
+    cmd.next.set(nullptr);
+    cmd.src = encoder_info->depth_crop_src;
+    cmd.src_slice = 0;
+    cmd.src_level = 0;
+    cmd.src_origin = depth_crop_origin;
+    cmd.src_size = {depth->width(), depth->height(), 1};
+    cmd.dst = encoder_info->depth;
+    cmd.dst_slice = 0;
+    cmd.dst_level = 0;
+    cmd.dst_origin = {0, 0, 0};
+  } else {
+    encoder_info->depth = access(depth, depth->fullView, ResourceAccess::Read).texture;
+  }
   encoder_info->motion_vector = access(motion_vector, mvViewId, ResourceAccess::Read).texture;
   encoder_info->output = access(output, output->fullView, ResourceAccess::Write).texture;
   if (exposure) {
     encoder_info->exposure = access(exposure, exposure->fullView, ResourceAccess::Read).texture;
+  }
+  if (reactive_mask) {
+    encoder_info->reactive_mask = access(reactive_mask, reactive_mask->fullView, ResourceAccess::Read).texture;
   }
   endPass();
 }
@@ -599,6 +643,28 @@ ArgumentEncodingContext::signalEvent(uint64_t value) {
   encoder_current = encoder_info;
   endPass();
 }
+
+#ifdef __APPLE__
+void ArgumentEncodingContext::interpolateFrame(
+    const std::array<Rc<Texture>, 6> &textures,
+    const std::shared_ptr<FrameInterpolationTicket> &ticket,
+    const WMTFrameInterpolationProps &props) {
+  assert(!encoder_current);
+  auto data = allocate<FrameInterpolationData>();
+  data->type = EncoderType::FrameInterpolation;
+  data->id = nextEncoderId();
+  data->fence_wait = {};
+  data->fence_update = {data->id};
+  data->ticket = ticket;
+  data->props = props;
+  encoder_current = data;
+  for (size_t i = 0; i < textures.size(); ++i)
+    if (textures[i])
+      ticket->resources[i] = access(textures[i], textures[i]->fullView,
+        i == 5 ? ResourceAccess::Write : ResourceAccess::Read).texture;
+  endPass();
+}
+#endif
 
 void
 ArgumentEncodingContext::signalEvent(WMT::Reference<WMT::Event> &&event, uint64_t value) {
@@ -650,6 +716,7 @@ ArgumentEncodingContext::startRenderPass(
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
+  beginEncoderDebugGroups(encoder_info);
 
   currentFrameStatistics().render_pass_count++;
 
@@ -674,6 +741,7 @@ ArgumentEncodingContext::startComputePass(uint64_t encoder_argbuf_size) {
   encoder_info->allocated_argbuf_offset = offset;
   encoder_info->allocated_argbuf_mapping = gpu_buffer_contents;
   encoder_current = encoder_info;
+  beginEncoderDebugGroups(encoder_info);
 
   currentFrameStatistics().compute_pass_count++;
 
@@ -692,15 +760,92 @@ ArgumentEncodingContext::startBlitPass() {
   encoder_info->cmd_head.next.set(0);
   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
   encoder_current = encoder_info;
+  beginEncoderDebugGroups(encoder_info);
 
   currentFrameStatistics().blit_pass_count++;
 
   return encoder_info;
 }
 
+namespace {
+
+constexpr unsigned kDebugPush = 0, kDebugPop = 1, kDebugSignpost = 2;
+
+bool
+hasDebugCommandList(EncoderData *encoder) {
+  return encoder && (encoder->type == EncoderType::Render || encoder->type == EncoderType::Compute ||
+                     encoder->type == EncoderType::Blit);
+}
+
+} // namespace
+
+void
+ArgumentEncodingContext::encodeDebugCommand(EncoderData *encoder, unsigned op, obj_handle_t label) {
+  wmtcmd_debug_label *cmd;
+  switch (encoder->type) {
+  case EncoderType::Render:
+    cmd = &encodeRenderCommand<wmtcmd_debug_label>();
+    cmd->type = op == kDebugPush ? WMTRenderCommandPushDebugGroup
+                : op == kDebugPop ? WMTRenderCommandPopDebugGroup
+                                  : WMTRenderCommandInsertDebugSignpost;
+    break;
+  case EncoderType::Compute:
+    cmd = &encodeComputeCommand<wmtcmd_debug_label>();
+    cmd->type = op == kDebugPush ? WMTComputeCommandPushDebugGroup
+                : op == kDebugPop ? WMTComputeCommandPopDebugGroup
+                                  : WMTComputeCommandInsertDebugSignpost;
+    break;
+  default:
+    cmd = &encodeBlitCommand<wmtcmd_debug_label>();
+    cmd->type = op == kDebugPush ? WMTBlitCommandPushDebugGroup
+                : op == kDebugPop ? WMTBlitCommandPopDebugGroup
+                                  : WMTBlitCommandInsertDebugSignpost;
+    break;
+  }
+  cmd->label = label;
+}
+
+void
+ArgumentEncodingContext::beginEncoderDebugGroups(EncoderData *encoder) {
+  if (debug_groups_.empty())
+    return;
+  for (auto label : debug_groups_)
+    encodeDebugCommand(encoder, kDebugPush, label);
+  encoder->debug_label = debug_groups_.back();
+}
+
+void
+ArgumentEncodingContext::pushDebugGroup(obj_handle_t label) {
+  debug_groups_.push_back(label);
+  if (hasDebugCommandList(encoder_current)) {
+    encodeDebugCommand(encoder_current, kDebugPush, label);
+    if (!encoder_current->debug_label)
+      encoder_current->debug_label = label;
+  }
+}
+
+void
+ArgumentEncodingContext::popDebugGroup() {
+  if (debug_groups_.empty())
+    return;
+  debug_groups_.pop_back();
+  if (hasDebugCommandList(encoder_current))
+    encodeDebugCommand(encoder_current, kDebugPop, NULL_OBJECT_HANDLE);
+}
+
+void
+ArgumentEncodingContext::insertDebugSignpost(obj_handle_t label) {
+  if (hasDebugCommandList(encoder_current))
+    encodeDebugCommand(encoder_current, kDebugSignpost, label);
+}
+
 void
 ArgumentEncodingContext::endPass() {
   assert(encoder_current);
+  if (hasDebugCommandList(encoder_current)) {
+    for (size_t i = 0; i < debug_groups_.size(); i++)
+      encodeDebugCommand(encoder_current, kDebugPop, NULL_OBJECT_HANDLE);
+  }
   encoder_last->next = encoder_current;
   encoder_last = encoder_current;
 
@@ -757,12 +902,12 @@ ArgumentEncodingContext::endVisibilityResultQuery(Rc<VisibilityResultQuery> &&qu
   active_visibility_query_count_--;
 }
 void
-ArgumentEncodingContext::bumpVisibilityResultOffset() {
+ArgumentEncodingContext::bumpVisibilityResultOffset(bool force) {
   auto render_encoder = currentRenderEncoder();
   render_encoder->use_visibility_result = render_encoder->use_visibility_result || bool(active_visibility_query_count_);
 
   uint64_t offset;
-  if (vro_state_.tryGetNextWriteOffset(active_visibility_query_count_, offset)) {
+  if (vro_state_.tryGetNextWriteOffset(active_visibility_query_count_, offset) || force) {
     auto &cmd = encodeRenderCommand<wmtcmd_render_setvisibilitymode>();
     cmd.type = WMTRenderCommandSetVisibilityMode;
     if (~offset == 0) {
@@ -963,6 +1108,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       }
       auto gpu_buffer_ = data->allocated_argbuf;
       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+      if (data->debug_label)
+        encoder.setLabel(WMT::String{data->debug_label});
       data->fence_wait.forEach(
           data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
           [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
@@ -1058,6 +1205,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
       auto encoder = cmdbuf.computeCommandEncoder(true);
+      if (data->debug_label)
+        encoder.setLabel(WMT::String{data->debug_label});
       data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
       struct wmtcmd_compute_setbuffer setcmd;
       setcmd.type = WMTComputeCommandSetBuffer;
@@ -1077,6 +1226,8 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Blit: {
       auto data = static_cast<BlitEncoderData *>(current);
       auto encoder = cmdbuf.blitCommandEncoder();
+      if (data->debug_label)
+        encoder.setLabel(WMT::String{data->debug_label});
       data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
       encoder.encodeCommands(&data->cmd_head);
       data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
@@ -1087,21 +1238,37 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
       auto t0 = clock::now();
-      auto drawable = data->presenter->encodeCommands(
-          cmdbuf, data->backbuffer, data->metadata,
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-          },
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-          }
-      );
-      auto t1 = clock::now();
-      currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
-      if (data->after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-      else
-        cmdbuf.presentDrawable(drawable);
+#ifdef __APPLE__
+      if (data->pair) {
+        // Preserve command-stream fence dependencies at this boundary. Immutable
+        // snapshots are read on the presentation queue only after source GPU
+        // completion, which also orders their untracked allocations across queues.
+        auto encoder = cmdbuf.blitCommandEncoder();
+        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
+        encoder.endEncoding();
+        data->presenter->deferFrameGeneration(cmdbuf, data->pair, data->metadata, data->after);
+      } else
+#endif
+      {
+        auto drawable = data->presenter->encodeCommands(
+            cmdbuf, data->backbuffer, data->metadata,
+            [&](WMT::RenderCommandEncoder encoder) {
+              data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+            },
+            [&](WMT::RenderCommandEncoder encoder) {
+              data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
+            }
+        );
+        if (drawable) {
+#ifdef __APPLE__
+          data->presenter->observe(drawable, currentFrameId());
+#endif
+          if (data->after > 0) cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+          else cmdbuf.presentDrawable(drawable);
+        }
+      }
+      currentFrameStatistics().drawable_blocking_interval += (clock::now() - t0);
       data->~PresentData();
       break;
     }
@@ -1162,17 +1329,18 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
+      auto scaler_fence = data->scaler->fence(seqId);
 
       auto begin_scaler = cmdbuf.blitCommandEncoder();
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
+      begin_scaler.updateFence(scaler_fence);
       begin_scaler.endEncoding();
 
-      cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
+      cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, scaler_fence);
 
       auto end_scaler = cmdbuf.blitCommandEncoder();
-      end_scaler.waitForFence(data->scaler->fence());
+      end_scaler.waitForFence(scaler_fence);
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
       end_scaler.endEncoding();
@@ -1192,22 +1360,52 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       data->~WaitForEventData();
       break;
     }
+    case EncoderType::FrameInterpolation: {
+#ifdef __APPLE__
+      auto data = static_cast<FrameInterpolationData *>(current);
+      auto ticket = data->ticket;
+      auto fence = ticket->interpolator->fence(seqId);
+      auto begin = cmdbuf.blitCommandEncoder();
+      data->fence_wait.forEach([&](auto id) { begin.waitForFence(fence_pool_[id]); });
+      begin.updateFence(fence);
+      begin.endEncoding();
+      auto &r = ticket->resources;
+      const WMTFrameInterpolationTextures textures = {r[0], r[1], r[2], r[3], r[4], r[5], fence};
+      auto payload = new std::shared_ptr<FrameInterpolationTicket>(ticket);
+      if (!WMTFrameInterpolationEncode(ticket->interpolator->interpolator(), cmdbuf,
+          &textures, &data->props, FrameInterpolationTicket::completed,
+          FrameInterpolationTicket::release, payload)) {
+        delete payload;
+        ticket->finish(false, 1);
+      }
+      auto end = cmdbuf.blitCommandEncoder();
+      end.waitForFence(fence);
+      data->fence_update.forEach([&](auto id) { end.updateFence(fence_pool_[id]); });
+      end.endEncoding();
+      data->~FrameInterpolationData();
+#endif
+      break;
+    }
     case EncoderType::TemporalUpscale: {
       auto data = static_cast<TemporalUpscaleData *>(current);
+      auto scaler_fence = data->scaler->fence(seqId);
 
       auto begin_scaler = cmdbuf.blitCommandEncoder();
       begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
       data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
+      if (data->depth_crop_src) {
+        begin_scaler.encodeCommands((const wmtcmd_blit_nop *)&data->depth_crop_cmd);
+      }
+      begin_scaler.updateFence(scaler_fence);
       begin_scaler.endEncoding();
 
       cmdbuf.encodeTemporalScale(
           data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure,
-          data->scaler->fence(), data->props
+          data->reactive_mask, scaler_fence, data->props
       );
 
       auto end_scaler = cmdbuf.blitCommandEncoder();
-      end_scaler.waitForFence(data->scaler->fence());
+      end_scaler.waitForFence(scaler_fence);
       end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
       data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
       end_scaler.endEncoding();
@@ -1290,6 +1488,10 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
   if (former->type == EncoderType::SampleTimestamp)
     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
   if (latter->type == EncoderType::SampleTimestamp)
+    return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+  // Optical-flow history is an ordering dependency even when callers supply
+  // disjoint immutable textures for consecutive submissions.
+  if (former->type == EncoderType::FrameInterpolation || latter->type == EncoderType::FrameInterpolation)
     return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
 
   while (former->type != latter->type) {
@@ -1382,7 +1584,8 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
     if (isEncoderSignatureMatched(r0, r1) &&
         // can't merge if latter's vertex wait for former's fragment
         !r1->fence_wait_vertex.intersectedWith(r0->fence_update)) {
-      for (unsigned i = 0; i < r0->render_target_count; i++) {
+      r1->render_target_count = std::max(r0->render_target_count, r1->render_target_count);
+      for (unsigned i = 0; i < r1->render_target_count; i++) {
         auto &a0 = r0->colors[i];
         auto &a1 = r1->colors[i];
         a1.load_action = a0.load_action;
@@ -1397,6 +1600,17 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       r1->stencil.store_action = r0->stencil.store_action;
 
       if ((void *)r0->cmd_tail != &r0->cmd_head) {
+        // r1's offset tracking starts with visibility disabled, so r0 must not
+        // leave it counting for one of its queries.
+        if (r0->use_visibility_result) {
+          auto novis = (wmtcmd_render_setvisibilitymode *)allocate_cpu_heap(sizeof(wmtcmd_render_setvisibilitymode), 16);
+          novis->type = WMTRenderCommandSetVisibilityMode;
+          novis->mode = WMTVisibilityResultModeDisabled;
+          novis->offset = 0;
+          novis->next.set(nullptr);
+          r0->cmd_tail->next.set(novis);
+          r0->cmd_tail = (wmtcmd_base *)novis;
+        }
         r0->cmd_tail->next.set(r1->cmd_head.next.get());
         r1->cmd_head.next.set(r0->cmd_head.next.get());
         r0->cmd_head.next.set(nullptr);
@@ -1471,9 +1685,9 @@ ArgumentEncodingContext::hasDataDependency(EncoderData *latter, EncoderData *for
 
 bool
 ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, RenderEncoderData *r1) {
-  // FIXME: it can be different?
-  if (r0->render_target_count != r1->render_target_count)
-    return false;
+  // Counts may differ: the engine binds all four slots with trailing nulls,
+  // MSC passes record only the targets they use. Slots past a pass's
+  // count are null, so the attachment comparison below covers both.
   if (r0->dsv_planar_flags != r1->dsv_planar_flags)
     return false;
   if (r0->dsv_readonly_flags != r1->dsv_readonly_flags)
@@ -1513,7 +1727,7 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
         return false;
     }
   }
-  for (unsigned i = 0; i < r0->render_target_count; i++) {
+  for (unsigned i = 0; i < std::max(r0->render_target_count, r1->render_target_count); i++) {
     auto &a0 = r0->colors[i];
     auto &a1 = r1->colors[i];
     if (a0.attachment != a1.attachment)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Metal.hpp"
+#include "dxmt_memstats.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
 #include "util_math.hpp"
@@ -26,6 +27,22 @@ public:
 
   void free_blocks(uint64_t coherent_id);
 
+  struct Snapshot {
+    uint64_t capacity = 0, blocks = 0, peak_capacity = 0, peak_blocks = 0;
+    uint64_t pending = 0, in_flight = 0, reusable = 0;
+  };
+
+  Snapshot snapshot(uint64_t pending_seq, uint64_t coherent_id) {
+    std::lock_guard<mutex> lock(mutex_);
+    Snapshot result{capacity_, fifo.size(), peak_capacity_, peak_blocks_};
+    for (const auto &allocation : fifo.entries()) {
+      auto &category = allocation.last_used_seq_id == pending_seq ? result.pending :
+                       allocation.last_used_seq_id > coherent_id ? result.in_flight : result.reusable;
+      category += allocation.total_size;
+    }
+    return result;
+  }
+
 private:
   struct Allocation {
     size_t allocated_size;
@@ -44,7 +61,11 @@ private:
     return {allocation.block, offset};
   };
 
-  std::queue<Allocation> fifo;
+  struct Queue : std::queue<Allocation> {
+    const auto &entries() const { return this->c; }
+  };
+  Queue fifo;
+  uint64_t capacity_ = 0, peak_capacity_ = 0, peak_blocks_ = 0;
   mutex mutex_;
   Allocator allocator_;
 };
@@ -94,8 +115,13 @@ public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
     void *mapped_address;
+    size_t counted_bytes = 0;
 
     ~Block() {
+      if (counted_bytes) {
+        memstats::staging_block_bytes -= counted_bytes;
+        memstats::staging_block_count--;
+      }
       if (mapped_address) {
         free(mapped_address);
         mapped_address = nullptr;
@@ -109,7 +135,9 @@ public:
       buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
+      counted_bytes = move.counted_bytes;
       move.mapped_address = nullptr;
+      move.counted_bytes = 0;
     };
   };
 
@@ -123,6 +151,9 @@ public:
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
+    block.counted_bytes = block_size;
+    memstats::staging_block_bytes += block_size;
+    memstats::staging_block_count++;
     return block;
   };
 
@@ -197,6 +228,7 @@ RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
     auto adhoc = front.total_size != BlockSize;
     if (expired || adhoc) {
       // can be deallocated
+      capacity_ -= front.total_size;
       fifo.pop();
       continue;
     }
@@ -214,6 +246,7 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     auto &front = fifo.front();
     if (front.last_used_seq_id < coherent_id) {
       if (front.total_size != BlockSize) {
+        capacity_ -= front.total_size;
         fifo.pop();
         continue;
       } else if (front.total_size >= block_size) {
@@ -235,6 +268,9 @@ RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
       .inc_time_to_live = 0,
       .block = allocator_.allocate(block_size),
   });
+  capacity_ += block_size;
+  peak_capacity_ = std::max(peak_capacity_, capacity_);
+  peak_blocks_ = std::max<uint64_t>(peak_blocks_, fifo.size());
   return fifo.back();
 };
 

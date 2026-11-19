@@ -126,6 +126,9 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
            (x.DomainShader == y.DomainShader) && 
            (x.GeometryShader == y.GeometryShader) &&
            (x.InputLayout == y.InputLayout) &&
+#ifdef __APPLE__
+           (x.SOLayout == y.SOLayout) &&
+#endif
            (x.DepthStencilFormat == y.DepthStencilFormat) &&
            (x.TopologyClass == y.TopologyClass) &&
            (x.RasterizationEnabled == y.RasterizationEnabled) &&
@@ -140,7 +143,7 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
 
 namespace dxmt {
 
-class MTLCompiledGraphicsPipeline : public ThreadpoolWork {
+class MTLCompiledGraphicsPipeline : public PipelineWork {
 public:
   /**
   NOTE: the current thread is blocked if it's not ready
@@ -148,17 +151,17 @@ public:
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
 };
 
-class MTLCompiledComputePipeline : public ThreadpoolWork {
+class MTLCompiledComputePipeline : public PipelineWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pComputePipeline) = 0;
 };
 
-class MTLCompiledGeometryPipeline : public ThreadpoolWork {
+class MTLCompiledGeometryPipeline : public PipelineWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
 };
 
-class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
+class MTLCompiledTessellationMeshPipeline : public PipelineWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
 };

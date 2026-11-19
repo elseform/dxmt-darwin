@@ -17,12 +17,14 @@
  */
 
 #include "Metal.hpp"
+#include "d3d11_pipeline_store.hpp"
 #include "airconv_public.h"
 #include "config/config.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
 #include "log/log.hpp"
+#include "dxmt_compile_counters.hpp"
 #include "thread.hpp"
 
 namespace dxmt {
@@ -82,7 +84,9 @@ public:
       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
           depth_stencil_format == WMTPixelFormatInvalid,
-          unorm_output_reg_mask});
+          unorm_output_reg_mask,
+          UnwrittenPixelInputs(pDesc->DomainShader->reflection(),
+                               pDesc->PixelShader->reflection())});
       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
     } else {
       PixelShader = nullptr;
@@ -91,7 +95,12 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (!ready_.load(std::memory_order_acquire)) {
+      auto t0 = clock::now();
+      ready_.wait(false, std::memory_order_acquire);
+      g_compile_counters.pso_waits++;
+      g_compile_counters.pso_wait_ns += compile_ns_since(t0);
+    }
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
                   hull_reflection.ThreadsPerPatch};
   }
@@ -174,7 +183,7 @@ public:
     {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
       state_rasterization_ =
-          device_->GetMTLDevice().newRenderPipelineState(info, err);
+          device_->GetPipelineStore().create(device_->GetMTLDevice(), info, err);
     }
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",
@@ -187,7 +196,8 @@ public:
   bool GetIsDone() { return ready_; }
 
   void SetIsDone(bool state) {
-    ready_.store(state);
+    if (completion) completion(state_rasterization_ != nullptr);
+    ready_.store(state, std::memory_order_release);
     ready_.notify_all();
   }
 

@@ -17,6 +17,7 @@
  */
 
 #include "dxmt_fence.hpp"
+#include "util_win32_compat.h"
 #include <thread>
 
 namespace dxmt {
@@ -43,7 +44,11 @@ Fence::reset() {
 
 EventListener::EventListener() :
     shared_event_listener_(SharedEventListener_create()),
-    event_listener_thread_([this]() { SharedEventListener_start(this->shared_event_listener_); }) {};
+    event_listener_thread_([this]() {
+      if (darwinThreadPriorityEnabled(DarwinPriorityRole::EventListener))
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+      SharedEventListener_start(this->shared_event_listener_);
+    }) {};
 
 EventListener::~EventListener() {
   // FIXME: potential deadlock if a device is created and immediately destroyed

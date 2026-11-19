@@ -24,8 +24,11 @@
 #include "dxmt_dynamic.hpp"
 #include "dxmt_staging.hpp"
 #include "dxmt_texture.hpp"
+#include "dxmt_texture_upload.hpp"
+#include "d3d11_texture.hpp"
 #include "d3d11_resource.hpp"
 #include "util_win32_compat.h"
+#include <limits>
 
 namespace dxmt {
 
@@ -354,6 +357,68 @@ struct SharedResourceData {
   D3DKMT_HANDLE mutex_handle;
 };
 
+static texture_upload::Selection
+DirectSharedEligibility(
+    const D3D11_TEXTURE2D_DESC1 &desc, const WMTTextureInfo &info,
+    const MTL_DXGI_FORMAT_DESC &format, const D3D11_SUBRESOURCE_DATA *data, bool &invalid_data
+) {
+  using S = texture_upload::Selection;
+  if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || info.type != WMTTextureType2D ||
+      desc.MipLevels == 0 || desc.MipLevels > 15)
+    return S::Dimension;
+  if (desc.Usage != D3D11_USAGE_IMMUTABLE) return S::Usage;
+  if (desc.CPUAccessFlags) return S::CpuAccess;
+  if (desc.BindFlags != D3D11_BIND_SHADER_RESOURCE) return S::Binding;
+  if (desc.MiscFlags) return S::Misc;
+  // Exclude typeless, depth/stencil, emulated/swizzled and non-direct layouts
+  // (notably RGB32 mapped to one R32 channel). Typed color resources keep
+  // their ordinary same-format 2D and one-slice 2D-array view family.
+  if (format.PlanarCount != 1 || !format.PixelFormat ||
+      (format.Flag & ~(MTL_DXGI_FORMAT_BC | MTL_DXGI_FORMAT_BACKBUFFER)) ||
+      (format.PixelFormat & WMTPixelFormatCustomSwizzle) ||
+      format.BytesPerTexel == 0 || MTLGetTexelSize(format.PixelFormat) != format.BytesPerTexel)
+    return S::Format;
+  const bool bc = format.Flag & MTL_DXGI_FORMAT_BC;
+  // Private storage lets the GPU compress uncompressed formats losslessly.
+  if (!bc && texture_upload::uncompressedPrivate()) return S::Uncompressed;
+  if (!data) return S::InitialData;
+  for (UINT level = 0; level < desc.MipLevels; ++level) {
+    const uint64_t width = std::max(1u, desc.Width >> level);
+    const uint64_t height = std::max(1u, desc.Height >> level);
+    const uint64_t row = (bc ? (width + 3) / 4 : width) * format.BytesPerTexel;
+    const uint64_t rows = bc ? (height + 3) / 4 : height;
+    const uint64_t span = (rows - 1) * data[level].SysMemPitch + row;
+    const auto address = reinterpret_cast<uintptr_t>(data[level].pSysMem);
+    // As in D3D11, only missing data fails. A pitch the direct path cannot
+    // use takes the staged upload.
+    if (!address) {
+      invalid_data = true;
+      return S::InitialData;
+    }
+    if (data[level].SysMemPitch < row || span > std::numeric_limits<size_t>::max() ||
+        address > std::numeric_limits<uintptr_t>::max() - (span - 1) ||
+        (data[level].SysMemSlicePitch && data[level].SysMemSlicePitch < span))
+      return S::Pitch;
+    // Metal requires whole texels/blocks in the source row stride. A D3D
+    // layout with other padding can still use the existing staging row copy.
+    if (data[level].SysMemPitch % format.BytesPerTexel) return S::Pitch;
+  }
+  return S::Private; // eligible, but Private remains the default
+}
+
+static bool
+ProbeDirectSharedViews(TextureAllocation *allocation, UINT mips) {
+  texture_upload::Timer timer(texture_upload::Metric::View);
+  auto parent = allocation->texture();
+  const auto format = parent.pixelFormat();
+  const WMTTextureSwizzleChannels swizzle{
+      WMTTextureSwizzleRed, WMTTextureSwizzleGreen, WMTTextureSwizzleBlue, WMTTextureSwizzleAlpha};
+  uint64_t id = 0;
+  auto array = parent.newTextureView(format, WMTTextureType2DArray, 0, mips, 0, 1, swizzle, id);
+  auto mip = parent.newTextureView(format, WMTTextureType2D, mips - 1, 1, 0, 1, swizzle, id);
+  return array && mip;
+}
+
 template <typename tag>
 HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
@@ -390,6 +455,47 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     }
   };
 
+  if (texture_upload::directShared() || texture_upload::diagnostics()) {
+    using S = texture_upload::Selection;
+    auto selection = S::Platform;
+    bool invalid_data = false;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if constexpr (std::is_same_v<tag, tag_texture_2d>) {
+      selection = DirectSharedEligibility(finalDesc, info, format_desc, pInitialData, invalid_data);
+    } else {
+      selection = S::Dimension;
+    }
+#endif
+    const auto bytes = texture_upload::logicalBytes(info);
+    if (texture_upload::directShared() && invalid_data) {
+      texture_upload::select(selection, finalDesc.Format, bytes);
+      return E_INVALIDARG;
+    }
+    if constexpr (std::is_same_v<tag, tag_texture_2d>) {
+      if (texture_upload::directShared() && selection == S::Private) {
+        Flags<TextureAllocationFlag> direct_flags;
+        direct_flags.set(TextureAllocationFlag::GpuReadonly);
+        direct_flags.set(TextureAllocationFlag::ShaderReadonly);
+        auto allocation = texture->allocate(direct_flags);
+        if (!allocation) {
+          selection = S::Allocation;
+        } else if (!ProbeDirectSharedViews(allocation.ptr(), finalDesc.MipLevels)) {
+          selection = S::Views;
+        } else {
+          // Ordinary Shared storage, not the cross-process Shared flag. Finish
+          // all CPU writes before the D3D object can be observed by a caller.
+          InitializeTextureData(pDevice, allocation->texture(), finalDesc, pInitialData);
+          texture->rename(std::move(allocation));
+          texture_upload::select(S::Shared, finalDesc.Format, bytes);
+          *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+              ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
+          return S_OK;
+        }
+      }
+    }
+    texture_upload::select(selection, finalDesc.Format, bytes);
+  }
+
   auto shared_flag =
       D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
   if (finalDesc.MiscFlags & shared_flag) {
@@ -407,6 +513,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
       flags.set(TextureAllocationFlag::ShaderReadonly);
     flags.set(TextureAllocationFlag::Shared);
     auto allocation = texture->allocate(flags);
+    if (!allocation) return E_OUTOFMEMORY;
 
     mach_port_t mach_port = allocation->machPort;
     if (!mach_port) {
@@ -470,7 +577,9 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), std::move(renamable), pDevice)));
   } else {
-    initialize(texture->allocate(flags));
+    auto allocation = texture->allocate(flags);
+    if (!allocation) return E_OUTOFMEMORY;
+    initialize(std::move(allocation));
     *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
         ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pDevice)));
   }

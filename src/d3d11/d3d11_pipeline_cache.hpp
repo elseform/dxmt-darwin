@@ -1,5 +1,6 @@
 #pragma once
 #include "d3d11_input_layout.hpp"
+#include "d3d11_interfaces.hpp"
 #include "d3d11_state_object.hpp"
 
 namespace dxmt {
@@ -7,6 +8,10 @@ namespace dxmt {
 class MTLD3D11PipelineCacheBase {
 public:
   virtual ~MTLD3D11PipelineCacheBase() {}
+  virtual PipelineStore& Store() = 0;
+  virtual HRESULT Prepare(MTL_PIPELINE_PROGRESS callback, void* context) = 0;
+  virtual HRESULT Progress(MTL_PIPELINE_PREPARATION_STATUS* status) = 0;
+  virtual void Cancel() = 0;
   virtual HRESULT AddVertexShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11VertexShader **ppShader) = 0;
   virtual HRESULT AddPixelShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11PixelShader **ppShader) = 0;
   virtual HRESULT AddHullShader(const void *pBytecode, uint32_t BytecodeLength, ID3D11HullShader **ppShader) = 0;

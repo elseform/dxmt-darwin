@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "dxmt_frame_interpolation.hpp"
 
 #include "Metal.hpp"
 #include "dxmt_buffer.hpp"
@@ -35,6 +36,7 @@
 #include "rc/util_rc_ptr.hpp"
 #include "airconv_public.h"
 #include <cassert>
+#include <type_traits>
 
 #define DXMT_IMPLEMENT_ME __builtin_unreachable();
 #define DXMT_UNREACHABLE __builtin_unreachable();
@@ -119,6 +121,7 @@ enum class EncoderType {
   TemporalUpscale,
   WaitForEvent,
   SampleTimestamp,
+  FrameInterpolation,
 };
 
 struct EncoderData {
@@ -128,6 +131,8 @@ struct EncoderData {
   FenceSet fence_wait;
   FenceSet fence_update;
   EncoderBarrierState barrier_state;
+  /* innermost debug group when the encoder began (or its first own group) */
+  obj_handle_t debug_label = NULL_OBJECT_HANDLE;
 };
 
 struct GSDispatchArgumentsMarshal {
@@ -183,6 +188,29 @@ struct RenderEncoderStencilAttachmentData {
   uint8_t clear_stencil;
 };
 
+// Render state a MSC draw left on its encoder (RenderEncoderData::msc).
+enum MSCStateBit : uint8_t {
+  kMSCStatePSO = 1,
+  kMSCStateRasterizer = 2,
+  kMSCStateDepthStencil = 4, // depth-stencil state and stencil reference
+  kMSCStateBlend = 8,
+  kMSCStateViewport = 16,
+  kMSCStateScissor = 32,
+  kMSCStateVisibility = 64, // the encoder's visibility mode was set explicitly
+};
+
+struct MSCRenderState {
+  obj_handle_t pso;
+  wmtcmd_render_setrasterizerstate rasterizer;
+  obj_handle_t dsso;
+  uint8_t stencil_ref;
+  float blend[4];
+  WMTViewport viewport;
+  WMTScissorRect scissor;
+  // MSCStateBit: which fields still match the encoder.
+  uint8_t valid;
+};
+
 struct RenderEncoderData : EncoderData {
   std::array<RenderEncoderColorAttachmentData, 8> colors;
   RenderEncoderDepthAttachmentData depth;
@@ -210,6 +238,18 @@ struct RenderEncoderData : EncoderData {
   bool use_emulated_so = 0;
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
+  /**
+  Set when a pipeline failed to compile and no PSO was encoded. Draws must be
+  skipped until a valid pipeline is bound again: otherwise they execute under
+  whichever pipeline was bound last, with bindings written for the failed
+  shader's layout, which can dereference non-resident memory.
+  */
+  bool pso_invalid = false;
+  /**
+  What the last MSC draw set, so the next one sends only what differs.
+  encodeRenderCommand clears a field's bit when any command sets that state.
+  */
+  MSCRenderState msc = {};
 };
 
 struct ComputeEncoderData : EncoderData {
@@ -250,6 +290,9 @@ struct PresentData : EncoderData {
   WMT::Reference<WMT::Texture> backbuffer;
   Rc<Presenter> presenter;
   double after;
+#ifdef __APPLE__
+  std::shared_ptr<FrameGenerationPresent> pair;
+#endif
   DXMTPresentMetadata metadata;
 };
 
@@ -281,9 +324,23 @@ struct TemporalUpscaleData : EncoderData {
   WMT::Reference<WMT::Texture> depth;
   WMT::Reference<WMT::Texture> motion_vector;
   WMT::Reference<WMT::Texture> exposure;
+  WMT::Reference<WMT::Texture> reactive_mask;
   Rc<TemporalScaler> scaler;
   WMTFXTemporalScalerProps props;
+  // When set, depth was cropped: `depth` is the crop destination and this
+  // command copies the subrect out of `depth_crop_src` into it. Encoded into
+  // the same begin-scaler blit encoder below instead of a dedicated blit
+  // pass, so DLSS doesn't pay for an extra encoder switch every frame.
+  WMT::Reference<WMT::Texture> depth_crop_src;
+  wmtcmd_blit_copy_from_texture_to_texture depth_crop_cmd;
 };
+
+#ifdef __APPLE__
+struct FrameInterpolationData : EncoderData {
+  std::shared_ptr<FrameInterpolationTicket> ticket;
+  WMTFrameInterpolationProps props;
+};
+#endif
 
 template <PipelineKind kind>
 constexpr DXMT_RESOURCE_RESIDENCY
@@ -601,6 +658,26 @@ public:
   encodeRenderCommand() {
     assert(encoder_current->type == EncoderType::Render);
     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
+    if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_setpso>)
+      encoder->msc.valid &= ~kMSCStatePSO;
+    else if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_setrasterizerstate>)
+      encoder->msc.valid &= ~kMSCStateRasterizer;
+    else if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_setdsso> ||
+                       std::is_same_v<cmd_struct, wmtcmd_render_setdepthstencilstate> ||
+                       std::is_same_v<cmd_struct, wmtcmd_render_setstencilref>)
+      encoder->msc.valid &= ~kMSCStateDepthStencil;
+    // Blend factor, with or without the stencil reference.
+    else if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_setblendcolor>)
+      encoder->msc.valid &= ~(kMSCStateBlend | kMSCStateDepthStencil);
+    else if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_setviewport> ||
+                       std::is_same_v<cmd_struct, wmtcmd_render_setviewports>)
+      encoder->msc.valid &= ~kMSCStateViewport;
+    else if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_setscissorrect> ||
+                       std::is_same_v<cmd_struct, wmtcmd_render_setscissorrects>)
+      encoder->msc.valid &= ~kMSCStateScissor;
+    // Indirect command buffers may set any of it.
+    else if constexpr (std::is_same_v<cmd_struct, wmtcmd_render_executecommands>)
+      encoder->msc.valid = 0;
     auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;
@@ -665,14 +742,25 @@ public:
     return (new (allocate_cpu_heap(sizeof(T), alignof(T))) T());
   };
 
-  void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata);
+  void present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata
+#ifdef __APPLE__
+    , std::shared_ptr<FrameGenerationPresent> pair = {}
+#endif
+  );
 
   void upscale(Rc<Texture> &texture, Rc<Texture> &upscaled, Rc<SpatialScaler> &scaler);
 
   void upscaleTemporal(
       Rc<Texture> &input, Rc<Texture> &output, Rc<Texture> &depth, Rc<Texture> &motion_vector, TextureViewKey mvViewId,
-      Rc<Texture> &exposure, Rc<TemporalScaler> &scaler, const WMTFXTemporalScalerProps &props
+      Rc<Texture> &exposure, Rc<Texture> &reactive_mask, Rc<TemporalScaler> &scaler,
+      const WMTFXTemporalScalerProps &props, Rc<Texture> *depth_crop_src = nullptr, WMTOrigin depth_crop_origin = {}
   );
+
+#ifdef __APPLE__
+  void interpolateFrame(const std::array<Rc<Texture>, 6> &textures,
+                        const std::shared_ptr<FrameInterpolationTicket> &ticket,
+                        const WMTFrameInterpolationProps &props);
+#endif
 
   void signalEvent(uint64_t value);
   void signalEvent(WMT::Reference<WMT::Event> &&event, uint64_t value);
@@ -697,6 +785,16 @@ public:
 
   void endPass();
 
+  /**
+  Debug groups for GPU captures. Every blit/compute/render command list is kept
+  balanced on its own: the open groups are pushed again when an encoder starts and
+  the ones still open are popped when it ends, so encoder reordering and merging
+  stay legal. `label` must be an NSString handle that outlives the frame.
+  */
+  void pushDebugGroup(obj_handle_t label);
+  void popDebugGroup();
+  void insertDebugSignpost(obj_handle_t label);
+
   constexpr EncoderData *
   currentEncoder() {
     assert(encoder_current);
@@ -707,6 +805,16 @@ public:
   currentEncoderId() {
     assert(encoder_current);
     return encoder_current->id;
+  }
+
+  /**
+  True when the current render encoder has no valid pipeline, because the last
+  pipeline bound to it failed to compile. Draw encoding must be skipped.
+  */
+  constexpr bool
+  renderPipelineInvalid() {
+    assert(encoder_current && encoder_current->type == EncoderType::Render);
+    return static_cast<RenderEncoderData *>(encoder_current)->pso_invalid;
   }
 
   constexpr RenderEncoderData *
@@ -780,7 +888,7 @@ public:
   void
   $$setEncodingContext(uint64_t seq_id, uint64_t frame_id);
 
-  void bumpVisibilityResultOffset();
+  void bumpVisibilityResultOffset(bool force = false);
   void beginVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
   void endVisibilityResultQuery(Rc<VisibilityResultQuery> &&query);
   void
@@ -829,11 +937,25 @@ public:
   uint32_t tess_num_output_control_point_element;
   uint32_t tess_threads_per_patch;
 
+  // Resources that stand in for unbound slots, as translated draws use them.
+  template <PipelineStage stage>
+  uint64_t
+  nullConstantBufferAddress() {
+    makeResident<stage, PipelineKind::Ordinary>(
+        dummy_cbuffer_, GetResidencyMask<PipelineKind::Ordinary>(stage, true, false)
+    );
+    return dummy_cbuffer_info_.gpu_address;
+  }
+  uint64_t
+  nullSamplerHandle() const {
+    return dummy_sampler_info_.gpu_resource_id;
+  }
+  static constexpr uint32_t kNullConstantBufferLength = 65536;
+
 private:
-  // Declared ahead of the command helpers below, which build their pipelines through this context
-  // in their constructors (ClearUAV reaches device_ through getComputePipeline): members start in
-  // declaration order, so declared after them it was still uninitialised memory there, and a game
-  // could die at start in newComputePipelineStateWithDescriptor on a garbage device.
+  /* Declared before the command contexts below on purpose: their constructors
+     build compute pipelines through ctx.device_, so it must be initialized
+     first. */
   WMT::Device device_;
 
 public:
@@ -882,6 +1004,10 @@ private:
   EncoderData *encoder_last = &encoder_head;
   EncoderData *encoder_current = nullptr;
   unsigned encoder_count_ = 0;
+
+  std::vector<obj_handle_t> debug_groups_;
+  void encodeDebugCommand(EncoderData *encoder, unsigned op, obj_handle_t label);
+  void beginEncoderDebugGroups(EncoderData *encoder);
   
   uint64_t encoder_id_ = kParityLane; // actually important to not start from 0
   std::array<WMT::Reference<WMT::Fence>, kParityLane> fence_pool_;

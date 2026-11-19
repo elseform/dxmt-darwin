@@ -20,6 +20,9 @@
 #include "dxmt_resource_initializer.hpp"
 #include "dxmt_format.hpp"
 #include "util_math.hpp"
+#include "util_env.hpp"
+#include "util_string.hpp"
+#include "dxmt_texture_upload.hpp"
 #include <cstdint>
 #include <mutex>
 
@@ -63,7 +66,13 @@ namespace dxmt {
 ResourceInitializer::ResourceInitializer(WMT::Device device) :
     device_(device),
     gpu_command_heap_allocator(StagingBufferBlockAllocator(
-        device, WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked, false
+        device,
+#if defined(__APPLE__) && defined(__aarch64__)
+        WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked,
+#else
+        WMTResourceStorageModeManaged | WMTResourceHazardTrackingModeUntracked,
+#endif
+        false
     )) {
   upload_queue_ = device.newCommandQueue(kResourceInitializerChunks);
   upload_queue_event_ = device.newSharedEvent();
@@ -74,7 +83,23 @@ ResourceInitializer::ResourceInitializer(WMT::Device device) :
 }
 
 ResourceInitializer::~ResourceInitializer() {
+  if (texture_upload::report(0, true)) logUploadPool(0);
   free(cpu_command_heap);
+}
+
+void
+ResourceInitializer::logUploadPool(uint64_t frame) {
+  std::unique_lock lock(mutex_);
+  const auto coherent = upload_queue_event_.signaledValue();
+  const auto pool = gpu_command_heap_allocator.snapshot(current_seq_id_, coherent);
+  const auto seq = current_seq_id_;
+  const auto bytes = pending_upload_bytes_;
+  lock.unlock();
+  WARN("Texture upload pool frame=", frame, " monotonic_ns=", texture_upload::timestamp(),
+       " seq=", seq, " completed=", coherent, " pending_upload_bytes=", bytes,
+       " capacity=", pool.capacity, " blocks=", pool.blocks, " peak_capacity=", pool.peak_capacity,
+       " peak_blocks=", pool.peak_blocks, " pending_capacity=", pool.pending,
+       " inflight_capacity=", pool.in_flight, " reusable_capacity=", pool.reusable);
 }
 
 uint64_t
@@ -273,12 +298,17 @@ ResourceInitializer::initWithData(
   size_t bytes_per_image_valid = is_3d_tex ? std::min(depth_pitch, bytes_per_image_needed) : bytes_per_image_needed;
   size_t total_bytes_needed = bytes_per_image_needed * depth_sub;
 
+  auto lock_start = texture_upload::timestamp();
   std::lock_guard<dxmt::mutex> lock(mutex_);
+  texture_upload::elapsed(texture_upload::Metric::LockWait, lock_start);
+  texture_upload::Timer hold(texture_upload::Metric::LockHold);
+  throttleUpload(total_bytes_needed);
   do {
     RETAIN(allocation);
     ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
     ALLOC_GPU(temp, total_bytes_needed);
 
+    auto copy_start = texture_upload::timestamp();
     for (auto depth = 0u; depth < depth_sub; depth++) {
       if (bytes_per_row_increment != bytes_per_row_needed) {
         for (auto row = 0u; row < (align(height_sub, block_size) / block_size); row++) {
@@ -295,6 +325,7 @@ ResourceInitializer::initWithData(
       }
     }
 
+    texture_upload::elapsed(texture_upload::Metric::StagingCopy, copy_start);
     copy->type = WMTBlitCommandCopyFromBufferToTexture;
     copy->src = temp;
     copy->src_offset = temp_offset;
@@ -387,6 +418,15 @@ ResourceInitializer::flushInternal() {
 
   auto seq_id = current_seq_id_++;
   auto cmdbuf = upload_queue_.commandBuffer();
+  if (texture_upload::diagnostics())
+    WARN("Texture upload batch seq=", seq_id, " monotonic_ns=", texture_upload::timestamp(),
+         " upload_bytes=", pending_upload_bytes_);
+  static const bool diagnostics = env::getEnvVar("DXMT_GPU_DIAGNOSTICS") == "1";
+  if (diagnostics) {
+    auto label = str::format("DXMT initializer seq=", seq_id, " uploadBytes=", pending_upload_bytes_,
+                             " commandBytes=", cpu_command_heap_offset);
+    cmdbuf.setLabel(WMT::String::string(label.c_str(), WMTUTF8StringEncoding));
+  }
   encode(cmdbuf);
   cmdbuf.encodeSignalEvent(upload_queue_event_, seq_id);
   cmdbuf.commit();
@@ -398,7 +438,10 @@ ResourceInitializer::flushInternal() {
 
 uint64_t
 ResourceInitializer::flushToWait() {
+  auto start = texture_upload::timestamp();
   std::lock_guard<dxmt::mutex> lock(mutex_);
+  texture_upload::elapsed(texture_upload::Metric::FlushWaitLock, start);
+  texture_upload::Timer hold(texture_upload::Metric::FlushHold);
 
   if (idle()) {
     gpu_command_heap_allocator.free_blocks(cached_coherent_seq_id);
@@ -416,6 +459,7 @@ ResourceInitializer::flushToWait() {
 void
 ResourceInitializer::reset() {
   cpu_command_heap_offset = 0;
+  pending_upload_bytes_ = 0;
 
   clear_render_pass_head.next = nullptr;
   clear_render_pass_tail = &clear_render_pass_head;
@@ -444,8 +488,30 @@ ResourceInitializer::encode(WMT::CommandBuffer cmdbuf) {
   }
 }
 
+void
+ResourceInitializer::throttleUpload(size_t size) {
+  if (pending_upload_bytes_ && pending_upload_bytes_ + size > kResourceInitializerMaxPendingUpload) {
+    auto start = texture_upload::timestamp();
+    auto seq_id = flushInternal();
+    texture_upload::elapsed(texture_upload::Metric::ThrottleSubmit, start);
+    /* Heap blocks are reused only once their batch is known to be finished.
+       Wait for the batch before this one, so the next allocations find free
+       blocks instead of growing the heap by everything a level load uploads
+       (the blocks then outlive the load, each expiring only after hundreds of
+       flushes). */
+    if (seq_id > 1) {
+      auto start = texture_upload::timestamp();
+      upload_queue_event_.waitUntilSignaledValue(seq_id - 1, -1);
+      texture_upload::elapsed(texture_upload::Metric::ThrottleWait, start);
+      cached_coherent_seq_id = upload_queue_event_.signaledValue();
+    }
+  }
+  pending_upload_bytes_ += size;
+}
+
 WMT::Buffer
 ResourceInitializer::allocateGpuHeap(size_t size, size_t &offset) {
+  texture_upload::Timer timer(texture_upload::Metric::StagingAllocate);
   auto [block, offset_] = gpu_command_heap_allocator.allocate(
       current_seq_id_, cached_coherent_seq_id, size, kResourceInitializerGpuUploadHeapAlignment
   );

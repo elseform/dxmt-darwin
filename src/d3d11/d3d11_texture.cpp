@@ -1,5 +1,6 @@
 #include "d3d11_texture.hpp"
 #include "d3d11_resource.hpp"
+#include "dxmt_texture_upload.hpp"
 
 namespace dxmt {
 
@@ -29,6 +30,7 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
                            const D3D11_SUBRESOURCE_DATA *subresources) {
   if (subresources == nullptr)
     return;
+  texture_upload::Timer chain(texture_upload::Metric::DirectChain);
   uint32_t width = Desc.Width;
   uint32_t height = Desc.Height;
   for (uint32_t level = 0; level < Desc.MipLevels; level++) {
@@ -40,6 +42,7 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
         WARN("RowPitch provided ", subresources[idx].SysMemPitch,
              ", expect at least ", bytes_per_row);
       }
+      texture_upload::Timer write(texture_upload::Metric::ReplaceRegion);
       target.replaceRegion(
           {0, 0, 0}, {width, height, 1}, level, slice,
           subresources[idx].pSysMem,

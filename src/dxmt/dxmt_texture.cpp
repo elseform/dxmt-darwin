@@ -18,6 +18,7 @@
 
 #include "dxmt_texture.hpp"
 #include "dxmt_residency.hpp"
+#include "dxmt_texture_upload.hpp"
 #include "wsi_platform.hpp"
 #include <atomic>
 #include <cassert>
@@ -48,6 +49,7 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
     allocation(allocation),
     key(descriptor, index, allocation->descriptor->miplevelCount()) {
   auto parent = allocation->texture();
+  texture_upload::Timer timer(texture_upload::Metric::View);
   texture = parent.newTextureView(
       descriptor.format, descriptor.type, descriptor.firstMiplevel, descriptor.miplevelCount,
       descriptor.firstArraySlice, descriptor.arraySize,
@@ -199,7 +201,16 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
     auto buffer = device_.newBuffer(buffer_info);
     return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
   }
+  auto start = texture_upload::timestamp();
   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
+  texture_upload::elapsed(
+      flags.test(TextureAllocationFlag::GpuPrivate) ? texture_upload::Metric::AllocatePrivate :
+      flags.test(TextureAllocationFlag::GpuManaged) ? texture_upload::Metric::AllocateManaged :
+                                                    texture_upload::Metric::AllocateShared, start);
+  if (!texture) {
+    texture_upload::count(texture_upload::Metric::AllocationFailure);
+    return {};
+  }
   return new TextureAllocation(this, std::move(texture), info, flags);
 }
 
