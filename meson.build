@@ -30,6 +30,15 @@ if not dxmt_crossbuild
   dxmt_include_dirs += dxmt_native_include_dirs
 endif
 
+# The native build targets macOS 26 regardless of the shell's
+# MACOSX_DEPLOYMENT_TARGET, so a plain ninja run matches build.py.
+macos_min_args = []
+if not dxmt_crossbuild and host_machine.system() == 'darwin'
+  macos_min_args = ['-mmacosx-version-min=26.0']
+  add_project_arguments(macos_min_args, language: ['c', 'cpp'])
+  add_project_link_arguments(macos_min_args, language: ['c', 'cpp'])
+endif
+
 source_prefix_path = fs.relative_to(
     meson.project_source_root(),
     meson.project_build_root()
@@ -67,6 +76,12 @@ native_compiler_args = [
   '-Wno-unused-const-variable',
   '-Wno-missing-braces',
   '-fblocks',
+  '-ffile-prefix-map=' + meson.project_source_root() + '=/dxmt',
+  '-fdebug-prefix-map=' + meson.project_source_root() + '=/dxmt',
+  '-ffile-prefix-map=' + meson.project_build_root() + '=/dxmt-build',
+  '-fdebug-prefix-map=' + meson.project_build_root() + '=/dxmt-build',
+  '-ffile-prefix-map=' + get_option('native_llvm_path') + '=/llvm',
+  '-fdebug-prefix-map=' + get_option('native_llvm_path') + '=/llvm',
 ]
 
 link_args = []
@@ -114,9 +129,9 @@ endif
 
 xcrun = find_program('xcrun')
 
-metalir_generator = generator(xcrun,
+metalir_generator = generator(find_program('build-metal.py'),
   output    : [ '@BASENAME@.air'],
-  arguments : [ '-sdk', 'macosx', 'metal', '-o', '@OUTPUT@', '-c', '@INPUT@', '@EXTRA_ARGS@'],
+  arguments : [ '@OUTPUT@', '@INPUT@', '@EXTRA_ARGS@'],
 )
 
 metallib_generator = generator(xcrun,
@@ -140,7 +155,9 @@ endif
 add_project_arguments('-DDXMT_PAGE_SIZE=4096', language: 'cpp')
 
 dxmt_version = vcs_tag(
-  command: ['git', 'describe', '--always'],
+  # Absolute path: vcs_tag runs the command from the source directory, so a
+  # build-relative files() path would not resolve and the version would fall back.
+  command: ['sh', meson.project_source_root() / 'build-aux' / 'version.sh', meson.project_source_root()],
   input:  'version.h.in',
   output: 'version.h',
 )
