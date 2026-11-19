@@ -1,3 +1,4 @@
+#include "dxmt_unreachable.hpp"
 #include "air_operations.hpp"
 #include "air_signature.hpp"
 #include "air_type.hpp"
@@ -79,7 +80,7 @@ auto extend_to_vec4(pvalue value) {
         return ctx.builder.CreateShuffleVector(value, {0, 1, 1, 1});
       if (vecTy->getNumElements() == 1)
         return ctx.builder.CreateShuffleVector(value, {0, 0, 0, 0});
-      assert(0 && "?");
+      DXMT_UNREACHABLE("?");
     } else {
       return ctx.builder.CreateVectorSplat(4, value);
     }
@@ -124,7 +125,7 @@ auto to_desired_type_from_int_vec4(pvalue vec4, llvm::Type *desired, uint32_t ma
           return ctx.builder.CreateExtractElement(
             ctx.builder.CreateBitCast(vec4, ctx.types._float4), (uint64_t)__builtin_ctz(mask)
           );
-        assert(0 && "unhandled vec4");
+        DXMT_UNREACHABLE("unhandled vec4");
       };
     return convert(vec4, desired);
   });
@@ -250,6 +251,15 @@ IREffect init_input_reg(
   });
 };
 
+IREffect init_input_reg_zero(uint32_t to_reg, uint32_t mask) {
+  return make_effect_bind([=](context ctx) {
+    return store_at_vec4_array_masked(
+      ctx.resource.input.ptr_int4, ctx.builder.getInt32(to_reg),
+      llvm::ConstantAggregateZero::get(ctx.types._int4), mask
+    );
+  });
+}
+
 IREffect init_input_reg_with_interpolation(
   uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
   air::Interpolation interpolation, uint32_t sampleidx_at
@@ -290,17 +300,19 @@ IREffect init_input_reg_with_interpolation(
 }
 
 std::function<IRValue(pvalue)>
-pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
+pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool zero_unused_lanes) {
   return [=](pvalue ret) {
     return make_irvalue_bind([=](context ctx) {
       auto const_index =
         llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-      return load_from_array_at(
-               ctx.resource.output.ptr_int4, const_index
-             ) >>= [=, &ctx](auto ivec4) {
+      // Metal validates every lane in the exported varying, including padding.
+      auto value = zero_unused_lanes
+          ? load_from_vec4_array_masked(ctx.resource.output.ptr_int4, const_index, mask)
+          : load_from_array_at(ctx.resource.output.ptr_int4, const_index);
+      return std::move(value) >>= [=, &ctx](auto ivec4) {
         auto desired_type =
           ctx.function->getReturnType()->getStructElementType(to_element);
-        return to_desired_type_from_int_vec4(ivec4, desired_type, mask) |
+        return to_desired_type_from_int_vec4(ivec4, desired_type, zero_unused_lanes ? 0b1111 : mask) |
                [=, &ctx](auto value) {
                  return ctx.builder.CreateInsertValue(ret, value, {to_element});
                };
@@ -366,7 +378,7 @@ pop_mesh_output_vertex_data(
   auto ctx = co_yield get_context();
   auto result = co_yield to_desired_type_from_int_vec4(
       co_yield load_from_vec4_array_masked(ctx.resource.output.ptr_int4, ctx.builder.getInt32(from_reg), mask),
-      air::get_llvm_type(desired_type, ctx.llvm), mask
+      air::get_llvm_type(desired_type, ctx.llvm), 0b1111
   );
   ctx.air.CreateSetMeshVertexData(vertex_id, idx, result);
   co_return {};

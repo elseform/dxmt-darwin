@@ -5,7 +5,11 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 26
+// Namespace of the on-disk converted shader cache (kDXMTShaderCacheVersion). Raise it whenever the converter
+// output for the same DXBC and variant digest changes: 31 = keep a pixel input when any covered
+// component was written upstream, 30 = zeroed varying padding,
+// 29 = geometry-shader clip/cull outputs and GS instance ID input.
+#define AIRCONV_VERSION 31
 
 #ifdef __cplusplus
 #include <string>
@@ -123,6 +127,13 @@ struct MTL_SHADER_REFLECTION {
   uint32_t NumOutputElement;
   uint32_t ThreadsPerPatch;
   uint32_t ArgumentTableQwords;
+  /**
+  non-system-value outputs the stage writes: bit r of [c] means register r
+  covers component c
+   */
+  uint32_t OutputElementMask[4];
+  /** non-system-value inputs a pixel shader reads, indexed as above */
+  uint32_t InputElementMask[4];
 };
 
 #if defined(__LP64__) || defined(_WIN64)
@@ -255,6 +266,12 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   uint32_t unorm_output_reg_mask;
   /** MTLPixelFormat */
   uint32_t pixel_formats[8];
+  /**
+  components of a pixel input the stage upstream of it never writes, indexed
+  as MTL_SHADER_REFLECTION::InputElementMask. An element reads as zero only
+  when every component it covers is set here.
+   */
+  uint32_t unwritten_input_mask[4];
 };
 
 struct SM50_IA_INPUT_ELEMENT {

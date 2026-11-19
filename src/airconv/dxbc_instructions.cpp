@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "dxmt_unreachable.hpp"
 #include "dxbc_instructions.hpp"
 #include "dxbc_converter.hpp"
 #include "shader_common.hpp"
@@ -48,8 +49,12 @@ auto readOperandRelativeIndex(
     };
   }
 
+  case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID: {
+    return IndexByOutputControlPointId{.offset = offset};
+  }
+
   default:
-    DXASSERT_DXBC(false);
+    DXMT_UNREACHABLE("unhandled operand index type");
   };
 };
 
@@ -66,7 +71,7 @@ auto readOperandIndex(
     return OpIndex.m_RegIndex;
 
   case D3D10_SB_OPERAND_INDEX_IMMEDIATE64:
-    DXASSERT_DXBC(false);
+    DXMT_UNREACHABLE("unreachable");
     break;
 
   case D3D10_SB_OPERAND_INDEX_RELATIVE: {
@@ -78,11 +83,11 @@ auto readOperandIndex(
   }
 
   case D3D10_SB_OPERAND_INDEX_IMMEDIATE64_PLUS_RELATIVE:
-    DXASSERT_DXBC(false);
+    DXMT_UNREACHABLE("unreachable");
     break;
 
   default:
-    DXASSERT_DXBC(false);
+    DXMT_UNREACHABLE("unreachable");
     break;
   }
 };
@@ -157,7 +162,7 @@ auto readDstOperand(
   }
 
   default:
-    assert(0 && "Unhandled operand type");
+    DXMT_UNREACHABLE("Unhandled operand type");
   }
 }
 
@@ -181,7 +186,7 @@ auto readSrcOperandSwizzle(const microsoft::D3D10ShaderBinary::COperandBase &O
     };
   }
   case D3D10_SB_OPERAND_4_COMPONENT_MASK_MODE: {
-    DXASSERT_DXBC(false && "can not read swizzle from mask");
+    DXMT_UNREACHABLE("can not read swizzle from mask");
     // DXASSERT_DXBC(O.m_WriteMask >> 4 == 0b1111);
     // return swizzle_identity;
   }
@@ -270,14 +275,14 @@ SrcOperand readSrcOperand(
     return SrcOperandInputICP{
       ._ = readSrcOperandCommon(O, read_type),
       .cpid = readOperandIndex(O.m_Index[0], O.m_IndexType[0], phase),
-      .regid = O.m_Index[1].m_RegIndex,
+      .regid = readOperandIndex(O.m_Index[1], O.m_IndexType[1], phase),
     };
   }
   case D3D11_SB_OPERAND_TYPE_OUTPUT_CONTROL_POINT: {
     return SrcOperandInputOCP{
       ._ = readSrcOperandCommon(O, read_type),
       .cpid = readOperandIndex(O.m_Index[0], O.m_IndexType[0], phase),
-      .regid = O.m_Index[1].m_RegIndex,
+      .regid = readOperandIndex(O.m_Index[1], O.m_IndexType[1], phase),
     };
   }
   case D3D11_SB_OPERAND_TYPE_INPUT_PATCH_CONSTANT: {
@@ -300,8 +305,7 @@ SrcOperand readSrcOperand(
 
   case D3D10_SB_OPERAND_TYPE_RASTERIZER: {
     DXASSERT_DXBC(O.m_IndexDimension == D3D10_SB_OPERAND_INDEX_0D);
-    DXASSERT_DXBC(false); // ?
-    break;
+    DXMT_UNREACHABLE("rasterizer operand as source");
   }
   case D3D10_SB_OPERAND_TYPE_CONSTANT_BUFFER: {
     if (O.m_IndexDimension == D3D10_SB_OPERAND_INDEX_2D) {
@@ -408,7 +412,7 @@ SrcOperand readSrcOperand(
     };
   }
   default:
-    DXASSERT_DXBC(false && "unhandled src operand");
+    DXMT_UNREACHABLE("unhandled src operand");
   }
 };
 
@@ -432,7 +436,7 @@ auto readSrcOperandResource(
       };
     }
   } else {
-    assert(0 && "interface resource is not supported yet");
+    DXMT_UNREACHABLE("interface resource is not supported yet");
   }
 }
 
@@ -520,7 +524,7 @@ std::variant<AtomicDstOperandUAV, AtomicOperandTGSM> readAtomicDst(
       .id = O.m_Index[0].m_RegIndex, .mask = O.m_WriteMask >> 4
     };
   }
-  assert(0 && "unexpected atomic operation destination");
+  DXMT_UNREACHABLE("unexpected atomic operation destination");
 }
 
 std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> readTypelessSrc(
@@ -534,7 +538,7 @@ std::variant<SrcOperandResource, SrcOperandUAV, SrcOperandTGSM> readTypelessSrc(
              microsoft::D3D11_SB_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY) {
     return readSrcOperandTGSM(O);
   }
-  assert(0 && "unexpected typeless load/store operation destination");
+  DXMT_UNREACHABLE("unexpected typeless load/store operation destination");
 }
 
 std::variant<SrcOperandResource, SrcOperandUAV> readSrcResourceOrUAV(
@@ -545,7 +549,7 @@ std::variant<SrcOperandResource, SrcOperandUAV> readSrcResourceOrUAV(
   } else if (O.m_Type == microsoft::D3D10_SB_OPERAND_TYPE_RESOURCE) {
     return readSrcOperandResource(O, phase);
   }
-  assert(0 && "unexpected resource operation destination");
+  DXMT_UNREACHABLE("unexpected resource operation destination");
 }
 
 auto

@@ -1,6 +1,7 @@
 #include "d3d11_shader.hpp"
 #include "Metal.hpp"
 #include "airconv_public.h"
+#include "dxmt_compile_counters.hpp"
 #include "config/config.hpp"
 #include "d3d11_input_layout.hpp"
 #include "sha1/sha1_util.hpp"
@@ -70,7 +71,17 @@ public:
       break;
     }
 
+    if (lib_data)
+      g_compile_counters.shader_cache_hits++;
     if (!lib_data) {
+      /* Counts every compile attempt, including failed ones. */
+      struct CompileTimer {
+        clock::time_point t0 = clock::now();
+        ~CompileTimer() {
+          g_compile_counters.shader_compiled++;
+          g_compile_counters.shader_compile_ns += compile_ns_since(t0);
+        }
+      } compile_timer;
       SM50_COMPILED_BITCODE bitcode;
       sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
 
@@ -172,6 +183,10 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
   h.update(variant.unorm_output_reg_mask);
   h.update(variant.dual_source_blending);
   h.update(variant.disable_depth_output);
+  // only hashed when set, so variants without unwritten inputs keep their key
+  if (variant.unwritten_input_mask != std::array<uint32_t, 4>{})
+    for (auto mask : variant.unwritten_input_mask)
+      h.update(mask);
   auto variant_digest = h.final();
   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
 
@@ -183,6 +198,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
     data.dual_source_blending = variant.dual_source_blending;
     data.disable_depth_output = variant.disable_depth_output;
     data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
+    memcpy(data.unwritten_input_mask, variant.unwritten_input_mask.data(), sizeof(data.unwritten_input_mask));
     memset(data.pixel_formats, 0, sizeof(data.pixel_formats));
 
     sm50_bitcode_t compile_result = nullptr;

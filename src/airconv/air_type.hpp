@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dxmt_unreachable.hpp"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Type.h"
 #include <cassert>
@@ -81,7 +82,7 @@ public:
     if(scalar == _float) {
       return _float4;
     }
-    assert(0 && "input is not a scalar or not implemented.");
+    DXMT_UNREACHABLE("input is not a scalar or not implemented.");
   };
 
   llvm::LLVMContext &context;

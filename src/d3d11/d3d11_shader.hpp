@@ -7,7 +7,9 @@
 #include "d3d11_input_layout.hpp"
 #include "sha1/sha1_util.hpp"
 #include "log/log.hpp"
+#include <array>
 #include <variant>
+#include <functional>
 
 struct MTL_COMPILED_SHADER {
   /**
@@ -104,11 +106,13 @@ struct ShaderVariantPixel {
   bool dual_source_blending;
   bool disable_depth_output;
   uint32_t unorm_output_reg_mask;
+  std::array<uint32_t, 4> unwritten_input_mask = {};
   bool operator==(const this_type &rhs) const {
     return sample_mask == rhs.sample_mask &&
            dual_source_blending == rhs.dual_source_blending &&
            disable_depth_output == rhs.disable_depth_output &&
-           unorm_output_reg_mask == rhs.unorm_output_reg_mask;
+           unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
+           unwritten_input_mask == rhs.unwritten_input_mask;
   }
 };
 
@@ -179,6 +183,20 @@ struct ShaderVariantVertexStreamOutput {
   }
 };
 
+/**
+Components a pixel shader reads that the shader of the last stage before
+rasterization never writes, per register and component. Metal rejects a
+fragment input the vertex shader does not write; D3D reads zero. An element
+stays linked when any component it covers was written.
+ */
+inline std::array<uint32_t, 4> UnwrittenPixelInputs(
+    const MTL_SHADER_REFLECTION &upstream, const MTL_SHADER_REFLECTION &pixel) {
+  std::array<uint32_t, 4> mask;
+  for (unsigned c = 0; c < 4; c++)
+    mask[c] = pixel.InputElementMask[c] & ~upstream.OutputElementMask[c];
+  return mask;
+}
+
 using ShaderVariant =
     std::variant<ShaderVariantDefault, ShaderVariantVertex, ShaderVariantPixel,
                  ShaderVariantTessellationVertexHull,
@@ -191,6 +209,11 @@ public:
   virtual ThreadpoolWork *RunThreadpoolWork() = 0;
   virtual bool GetIsDone() = 0;
   virtual void SetIsDone(bool state) = 0;
+};
+
+class PipelineWork : public ThreadpoolWork {
+public:
+  std::function<void(bool)> completion;
 };
 
 class CompiledShader : public ThreadpoolWork {

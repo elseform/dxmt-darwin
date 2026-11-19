@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "dxmt_unreachable.hpp"
 #include "adt.hpp"
 #include "shader_common.hpp"
 #include "llvm/IR/DataLayout.h"
@@ -675,7 +676,7 @@ inline TextureKind to_air_resource_type(
   default:
     break;
   };
-  assert(0 && "unreachable");
+  DXMT_UNREACHABLE("unreachable");
 };
 
 inline MSLScalerType
@@ -688,7 +689,7 @@ to_air_scaler_type(dxmt::shader::common::ScalerDataType type) {
   case shader::common::ScalerDataType::Int:
     return msl_int;
   case shader::common::ScalerDataType::Double:
-    assert(0 && "");
+    DXMT_UNREACHABLE("");
     break;
   }
 }

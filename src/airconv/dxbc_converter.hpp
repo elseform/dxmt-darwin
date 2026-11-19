@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dxmt_unreachable.hpp"
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -268,8 +269,11 @@ IREffect init_input_reg_with_interpolation(
   air::Interpolation interpolation, uint32_t sampleidx_at
 );
 
+/** sets the components of an input register that no stage supplies to zero */
+IREffect init_input_reg_zero(uint32_t to_reg, uint32_t mask);
+
 std::function<IRValue(pvalue)>
-pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element);
+pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool zero_unused_lanes = false);
 
 std::function<IRValue(pvalue)>
 pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
@@ -296,7 +300,7 @@ constexpr air::MSLScalerOrVectorType to_msl_type(RegisterComponentType type) {
   switch (type) {
   default:
   case RegisterComponentType::Unknown: {
-    assert(0 && "unknown component type");
+    DXMT_UNREACHABLE("unknown component type");
     break;
   }
   case RegisterComponentType::Uint:
@@ -331,6 +335,7 @@ struct SignatureContext {
   bool skip_vertex_output;
   uint32_t pull_mode_reg_mask;
   uint32_t unorm_output_reg_mask;
+  uint32_t unwritten_input_mask[4];
   // it is considered optional (as a hint)
   air::MTLPixelFormat pixel_formats[8];
 
@@ -347,6 +352,7 @@ struct SignatureContext {
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
       unorm_output_reg_mask(0) {
+    memset(unwritten_input_mask, 0, sizeof(unwritten_input_mask));
     memset(pixel_formats, 0, sizeof(pixel_formats));
   };
 };
@@ -453,6 +459,29 @@ public:
     return bbs.front().get();
   }
 };
+
+class SM50ErrorInternal {
+public:
+  llvm::SmallVector<char, 0> buf;
+};
+
+#define SM50_RETURN_ERROR(errorObj, ppError, errorCode) \
+  do { \
+    if (ppError) \
+      *(ppError) = (sm50_error_t)(errorObj).release(); \
+    return errorCode; \
+  } while (0)
+
+// Bit r of slots[c] means register r's element covers component c, not only
+// that the element starts there. A float4 written from .x also covers .zw.
+inline void cover_register_components(uint32_t (&slots)[4], uint32_t components, uint32_t reg) {
+  if (reg >= 32)
+    return;
+  components &= 0xFu;
+  for (unsigned component = 0; component < 4; ++component)
+    if (components & (1u << component))
+      slots[component] |= 1u << reg;
+}
 
 void handle_signature(
   microsoft::CSignatureParser &inputParser,

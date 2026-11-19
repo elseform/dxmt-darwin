@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include "dxmt_unreachable.hpp"
 #include "dxbc_converter.hpp"
 #include <format>
 
@@ -44,7 +45,7 @@ to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
   case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE:
     return air::Interpolation::center_no_perspective;
   default:
-    assert(0 && "Unexpected D3D10_SB_INTERPOLATION_MODE");
+    DXMT_UNREACHABLE("Unexpected D3D10_SB_INTERPOLATION_MODE");
   }
 }
 
@@ -135,15 +136,21 @@ void handle_signature_vs(
         [=, type = (InputAttributeComponentType)sig.componentType(),
          name = sig.consistentAttributeName()](SignatureContext &ctx) {
           if (ctx.ia_layout) {
+            bool supplied = false;
             for (unsigned i = 0; i < ctx.ia_layout->num_elements; i++) {
               if (ctx.ia_layout->elements[i].reg == reg) {
                 ctx.prologue << pull_vertex_input(
                   ctx.func_signature, reg, mask, ctx.ia_layout->elements[i],
                   ctx.ia_layout->slot_mask
                 );
+                supplied = true;
                 break;
               }
             }
+            // the input layout may omit an input the shader does not always
+            // read (see ExtractMTLInputLayoutElements)
+            if (!supplied)
+              ctx.prologue << init_input_reg_zero(reg, mask);
           } else {
             auto assigned_index = ctx.func_signature.DefineInput(
               InputVertexStageIn{.attribute = reg, .type = type, .name = name}
@@ -180,7 +187,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
+        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index, /*zero_unused_lanes=*/true);
       });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
@@ -200,7 +207,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
+        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index, /*zero_unused_lanes=*/true);
       });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
@@ -261,7 +268,7 @@ void handle_signature_vs(
       signature_handlers.push_back([=](SignatureContext &ctx) {
         if (ctx.skip_vertex_output)
           return;
-        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index);
+        ctx.epilogue >> pop_output_reg(reg, mask, assigned_index, /*zero_unused_lanes=*/true);
       });
       break;
     }
@@ -388,7 +395,7 @@ void handle_signature_ps(
       });
       break;
     default:
-      assert(0 && "Unexpected/unhandled input system value");
+      DXMT_UNREACHABLE("Unexpected/unhandled input system value");
       break;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -419,7 +426,7 @@ void handle_signature_ps(
       assigned_index = func_signature.DefineInput(InputPrimitiveID{});
       break;
     default:
-      assert(0 && "Unexpected/unhandled input system value");
+      DXMT_UNREACHABLE("Unexpected/unhandled input system value");
       break;
     }
     signature_handlers.push_back([=](SignatureContext &ctx) {
@@ -441,6 +448,21 @@ void handle_signature_ps(
     signature_handlers.push_back([=, type = sig.componentType(), name = sig.consistentAttributeName()]
     (SignatureContext &ctx) {
       bool pull_mode = bool(ctx.pull_mode_reg_mask & (1 << reg)) && interpolation != air::Interpolation::flat;
+      // Zero the element only when every component it reads is absent upstream.
+      // A float4 written from .x still covers a pixel element that starts at .z.
+      // Distinct packed elements stay separate: TEXCOORD0.xy does not supply FOG in .z.
+      unsigned covered = sig.mask() & 0xFu;
+      bool written = false;
+      for (unsigned component = 0; component < 4; ++component) {
+        if ((covered & (1u << component)) == 0)
+          continue;
+        if (reg < 32 && (ctx.unwritten_input_mask[component] & (1u << reg)) == 0)
+          written = true;
+      }
+      if (!pull_mode && covered && !written) {
+        ctx.prologue << init_input_reg_zero(reg, mask);
+        return;
+      }
       auto assigned_index = ctx.func_signature.DefineInput(InputFragmentStageIn{
         .user = name, .type = to_msl_type(type), .interpolation = interpolation, .pull_mode = pull_mode
       });
@@ -899,6 +921,15 @@ void handle_signature_ds(
           );
         }
       }
+      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+      func_signature.DefineMeshVertexOutput(OutputMeshData{
+        .user = std::format("SV_ClipDistance{}", reg),
+        .type = msl_float4,
+        .index = mesh_vertex_data_index
+      });
+      mesh_output_handlers.push_back([=](MeshOutputContext &output) -> IREffect {
+        return pop_mesh_output_vertex_data(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+      });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
@@ -910,6 +941,15 @@ void handle_signature_ds(
           );
         }
       }
+      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+      func_signature.DefineMeshVertexOutput(OutputMeshData{
+        .user = std::format("SV_CullDistance{}", reg),
+        .type = msl_float4,
+        .index = mesh_vertex_data_index
+      });
+      mesh_output_handlers.push_back([=](MeshOutputContext &output) -> IREffect {
+        return pop_mesh_output_vertex_data(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+      });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
@@ -1111,6 +1151,7 @@ handle_signature_gs(
       break;
     }
     case microsoft::D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
+    case microsoft::D3D11_SB_OPERAND_TYPE_INPUT_GS_INSTANCE_ID:
       break;
     default:
       assert(0 && "unhandled geometry shader input");
@@ -1133,6 +1174,15 @@ handle_signature_gs(
           sm50_shader->clip_distance_scalars.push_back({.component = (uint8_t)(i), .reg = (uint8_t)reg});
         }
       }
+      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+      func_signature.DefineMeshVertexOutput(OutputMeshData{
+        .user = std::format("SV_ClipDistance{}", reg),
+        .type = msl_float4,
+        .index = mesh_vertex_data_index
+      });
+      mesh_output_handlers.push_back([=](MeshOutputContext &output) -> IREffect {
+        return pop_mesh_output_vertex_data(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+      });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }
@@ -1142,6 +1192,15 @@ handle_signature_gs(
           sm50_shader->cull_distance_scalars.push_back({.component = (uint8_t)(i), .reg = (uint8_t)reg});
         }
       }
+      auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+      func_signature.DefineMeshVertexOutput(OutputMeshData{
+        .user = std::format("SV_CullDistance{}", reg),
+        .type = msl_float4,
+        .index = mesh_vertex_data_index
+      });
+      mesh_output_handlers.push_back([=](MeshOutputContext &output) -> IREffect {
+        return pop_mesh_output_vertex_data(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+      });
       max_output_register = std::max(reg + 1, max_output_register);
       break;
     }

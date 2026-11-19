@@ -1,3 +1,4 @@
+#include "dxmt_unreachable.hpp"
 #include "DXBCParser/ShaderBinary.h"
 #include "dxbc_converter.hpp"
 #include "dxbc_instructions.hpp"
@@ -58,7 +59,7 @@ to_shader_scaler_type(microsoft::D3D10_SB_RESOURCE_RETURN_TYPE type) {
   case microsoft::D3D11_SB_RETURN_TYPE_UNUSED:
     break;
   }
-  assert(0 && "invalid D3D10_SB_RESOURCE_RETURN_TYPE");
+  DXMT_UNREACHABLE("invalid D3D10_SB_RESOURCE_RETURN_TYPE");
 };
 
 std::vector<std::unique_ptr<BasicBlock>>
@@ -338,7 +339,7 @@ read_control_flow(
                         : UINT_MAX;
         break;
       default:
-        DXASSERT_DXBC(false);
+        DXMT_UNREACHABLE("unreachable");
       }
       shader_info.cbufferMap[RangeID] = {
           .range =
@@ -364,7 +365,7 @@ read_control_flow(
                         : UINT_MAX;
         break;
       default:
-        DXASSERT_DXBC(false);
+        DXMT_UNREACHABLE("unreachable");
       }
       shader_info.samplerMap[RangeID] = {
           .range = {.range_id = RangeID, .lower_bound = LB, .size = RangeSize, .space = Inst.m_SamplerDecl.Space},
@@ -690,6 +691,7 @@ read_control_flow(
         return cloned;
       };
 
+      auto call_return_point = call->return_point;
       bb->target = BasicBlockUnconditionalBranch{clone(func_entries.at(call->func_id))};
 
       while (!block_to_redirect.empty()) {
@@ -699,8 +701,8 @@ read_control_flow(
         cloned->target = std::visit(
             patterns{
                 [](BasicBlockUndefined) -> BasicBlockTarget { return BasicBlockUndefined{}; },
-                [&](BasicBlockReturn ret) -> BasicBlockTarget {
-                  return BasicBlockUnconditionalBranch{call->return_point};
+                [=](BasicBlockReturn ret) -> BasicBlockTarget {
+                  return BasicBlockUnconditionalBranch{call_return_point};
                 },
                 [&](BasicBlockUnconditionalBranch uncond) -> BasicBlockTarget {
                   return BasicBlockUnconditionalBranch{clone(uncond.target)};
