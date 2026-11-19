@@ -49,6 +49,16 @@ Then `./toolchains/llvm` contains what we need later.
 
 For `arm64` target, just replace any occurance of `x86_64` to `arm64` above.
 
+For native Darwin releases, run `python3 build-llvm.py` to build pinned
+Git revision `8dfdcc7b7bf66834a761bd8de445840ef68e4d1a` (LLVM 15.0.7) for
+ARM64/macOS 26 with source/debug prefix maps. It installs under the sibling
+`builds/deps/llvm/15.0.7-macos26` directory, which `python3 build.py` uses by
+default. `DXMT_LLVM_PREFIX` overrides the destination/selection in both scripts.
+The native C/C++ and Metal builds map source/build roots and reconfigure Meson so
+changed dependency paths take effect. Previously built LLVM libraries can retain
+absolute assertion paths even after stripping; rebuild them rather than editing
+binary strings. Wine builds keep their existing toolchain selection.
+
 ## Setup Wine
 
 > Skip this part if you are NOT doing a **Cross Build**
@@ -112,10 +122,41 @@ The following environment variables can be used for **debugging** purposes.
 - `MTL_CAPTURE_ENABLED=1` Enable Metal frame capture
 - `DXMT_CAPTURE_EXECUTABLE="the executable name without extension"` Must be set to enable Metal frame capture. Press F10 to generate a capture. The captured result will be stored in the same directory as the executable.
 - `DXMT_CAPTURE_FRAME=n` Automatically capture n-th frame. Useful for debugging a replay.
+- `IMTLD3D11ContextExt3::CaptureNextTemporalUpscale()` arms capture of the next valid
+  temporal submission on an immediate context. Requires capture enabled at startup;
+  deferred contexts are rejected. The encoding thread captures only the command
+  buffer containing that submission, starting before buffer creation and stopping
+  after commit. Loading or rejected temporal submissions do not consume the request.
+  `DXMT_CAPTURE_OUTPUT_DIR` selects an existing output directory for these traces;
+  default is the working directory. START/STOP/FAILED records identify frame/chunk/path.
 - `DXMT_LOG_LEVEL=none|error|warn|info|debug` Controls message logging.
 - `DXMT_LOG_PATH=/some/directory` Changes path where log files are stored. Set to `none` to disable log file creation entirely, without disabling logging.
 - `DXMT_SHADER_CACHE=0`: Disables the internal shader cache.
 - `DXMT_SHADER_CACHE_PATH=/some/absolute/darwin/directory`: Path to internal shader cache files. Default to `$(getconf DARWIN_USER_CACHE_DIR)/dxmt/<executable name with extension>`.
+- Native `DXMT_PIPELINE_PROFILE=<64 lowercase hex characters>`: application-supplied
+  installation/profile/source/settings identity. Enables bounded recording of
+  graphics, compute, geometry and tessellation requests in `pipelines-v1` under
+  the shader cache root. `DXMT_SHADER_CACHE=0` disables this cache too.
+  `IMTLD3D11PipelinePreparation1` replays recorded combinations headlessly through
+  the normal compiler scheduler, with progress and cancellation. Submitted tasks
+  drain before it returns. Device archives are separated by GPU and OS build;
+  archive failures retry ordinary pipeline creation. Only one device/process
+  writes a generation; other instances may read it. Clear `pipelines-v1` with
+  the application cache-clear control to discard records, DXBC and archives.
+- Native `DXMT_PIPELINE_ARCHIVE_VERIFY=1`: diagnostic fail-on-archive-miss lookup.
+  Successful lookups are logged; misses log and retry normal compilation. Leave
+  this unset in ordinary use. Bump the DXMT pipeline revision when changing
+  descriptor or variant generation; AIR converter and Metal target versions and
+  code-generation settings also select new generations.
+- `DXMT_GPU_DIAGNOSTICS=1`: Request Metal encoder execution status for command-buffer errors.
+  Failed buffers emit `[DXMT GPU]` records to the macOS unified log, including render
+  frame/chunk or initializer sequence/upload size, encoder labels and states, and
+  temporal resource snapshots. `faulted` identifies an encoder reported to have caused
+  an error; `affected` alone does not. The option is read once before the first command
+  buffer; set it before starting the process. It adds completion handlers and Metal
+  error-tracking overhead, leaves resource lifetimes and submission order unchanged,
+  and is disabled by default. To export recent records:
+  `log show --last 10m --style compact --predicate 'eventMessage CONTAINS "[DXMT GPU]"'`.
 
 
 ### Logs
