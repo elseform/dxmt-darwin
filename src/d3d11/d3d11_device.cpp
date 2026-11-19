@@ -41,7 +41,7 @@ const GUID kGpaUUID = {0xccffef16,
                        0x468f,
                        {0xbc, 0xe3, 0xcd, 0x95, 0x33, 0x69, 0xa3, 0x9a}};
 
-class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
+class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLD3D11PipelinePreparation1, public IMTLSwapChainFactory {
 friend class MTLD3D11DXGIDevice;
 public:
   MTLD3D11DeviceImpl(
@@ -1050,6 +1050,16 @@ public:
     commandlist_pool_->CreateCommandList(pCommandList);
   };
 
+  PipelineStore& GetPipelineStore() override { return pipeline_cache_->Store(); }
+  HRESULT STDMETHODCALLTYPE PreparePipelines(MTL_PIPELINE_PROGRESS callback, void* context) override {
+    Com<IMTLD3D11PipelinePreparation1> lifetime(this);
+    return pipeline_cache_->Prepare(callback, context);
+  }
+  HRESULT STDMETHODCALLTYPE GetPipelinePreparationStatus(MTL_PIPELINE_PREPARATION_STATUS* status) override {
+    return pipeline_cache_->Progress(status);
+  }
+  void STDMETHODCALLTYPE CancelPipelinePreparation() override { pipeline_cache_->Cancel(); }
+
   virtual void STDMETHODCALLTYPE SetShaderExtensionSlot(UINT Slot) final {
     // TODO
   };
@@ -1188,6 +1198,11 @@ public:
 
     if (riid == __uuidof(IMTLSwapChainFactory)) {
       *ppvObject = ref_and_cast<IMTLSwapChainFactory>(&d3d11_device_);
+      return S_OK;
+    }
+
+    if (riid == __uuidof(IMTLD3D11PipelinePreparation1)) {
+      *ppvObject = ref_and_cast<IMTLD3D11PipelinePreparation1>(&d3d11_device_);
       return S_OK;
     }
 

@@ -8,6 +8,7 @@
 #include "d3d11_context.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_hud_state.hpp"
+#include "dxmt_perf.hpp"
 #include "dxmt_statistics.hpp"
 #include "dxmt_presenter.hpp"
 #include "log/log.hpp"
@@ -25,6 +26,8 @@
 #include "dxmt_presenter.hpp"
 #include <atomic>
 #include <cfloat>
+#include <cmath>
+#include "d3d11_interfaces.hpp"
 #include <format>
 
 /**
@@ -34,6 +37,47 @@ This value is 1 by default.
 constexpr size_t kSwapchainLatency = 1;
 
 namespace dxmt {
+
+/**
+Paces the app thread to a steady present cadence (PerfFlag::FrameLimiter), so the
+game's frame timing is even and matches the display pacing set through
+presentDrawableAfterMinimumDuration.
+*/
+class FrameLimiter {
+public:
+  void
+  wait(double interval_seconds, FrameStatistics &statistics) {
+    auto interval = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(interval_seconds));
+    auto now = clock::now();
+    if (next_ == clock::time_point{} || now > next_ + interval) {
+      // first frame, or more than a whole interval late: resynchronize instead of catching up
+      next_ = now + interval;
+      return;
+    }
+    if (now < next_) {
+      sleepUntil(next_);
+      statistics.limiter_interval += clock::now() - now;
+    }
+    next_ += interval;
+  }
+
+private:
+  static void
+  sleepUntil(clock::time_point deadline) {
+    for (;;) {
+      auto remaining = deadline - clock::now();
+      if (remaining <= clock::duration::zero())
+        return;
+      auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
+      if (remaining_ms > 2)
+        Sleep(DWORD(remaining_ms - 1));
+      else
+        SwitchToThread(); // yield for the last milliseconds instead of oversleeping
+    }
+  }
+
+  clock::time_point next_{};
+};
 
 WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format) {
   switch (format) {
@@ -116,6 +160,59 @@ public:
 
 template <bool EnableMetalFX>
 class MTLD3D11SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D11Device> {
+#ifdef __APPLE__
+  class FrameGenerationExtension : public IMTLDXGIFrameGeneration {
+    MTLD3D11SwapChain *owner;
+  public:
+    FrameGenerationExtension(MTLD3D11SwapChain *owner) : owner(owner) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override { return owner->QueryInterface(id, out); }
+    ULONG STDMETHODCALLTYPE AddRef() override { return owner->AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return owner->Release(); }
+    HRESULT STDMETHODCALLTYPE ResetFrameGeneration(UINT64 generation) override {
+      std::lock_guard lock(owner->device_->mutex);
+      if (!generation) return E_INVALIDARG;
+      WMTFramePresentReset(owner->presenter->framePresentState(), generation);
+      owner->frame_pair_.reset();
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetFrameGenerationStatus(MTL_FRAME_GENERATION_PRESENT_STATUS *s) override {
+      if (!s) return E_POINTER;
+      if (s->Size != sizeof(*s) || s->Version != 1) return E_INVALIDARG;
+      return WMTFramePresentStatus(owner->presenter->framePresentState(), s->Generation, s->FrameId,
+        &s->Pending, &s->Reason, &s->RealCount, &s->GeneratedCount,
+        &s->LastRealTime, &s->LastGeneratedTime) ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE QueueFrameGeneration(const MTL_FRAME_GENERATION_PRESENT_DESC *d) override {
+      std::lock_guard lock(owner->device_->mutex);
+      if (!d) return E_POINTER;
+      if (d->Size != sizeof(*d) || d->Version != 1 || !d->Generation || !d->FrameId ||
+          !std::isfinite(d->DeltaTime) || d->DeltaTime <= 0 || !d->Real) return E_INVALIDARG;
+      if constexpr (EnableMetalFX) return E_NOTIMPL;
+      if (owner->frame_pair_) return DXGI_ERROR_WAS_STILL_DRAWING;
+      auto pair = std::make_shared<FrameGenerationPresent>();
+      pair->state = owner->presenter->framePresentState();
+      pair->generation = d->Generation; pair->frame = d->FrameId; pair->delta = d->DeltaTime;
+      pair->interpolation = owner->device_context_->GetFrameInterpolationState();
+      ID3D11Resource *resources[] = {d->Real, d->Generated};
+      for (size_t i = 0; i < 2; ++i) {
+        if (!resources[i]) continue;
+        Com<ID3D11Device> device;
+        resources[i]->GetDevice(&device);
+        if (device.ptr() != static_cast<ID3D11Device *>(owner->device_)) return E_INVALIDARG;
+        auto t = static_cast<D3D11ResourceCommon *>(resources[i])->texture();
+        if (!t || t->sampleCount() != 1 || t->arrayLength() != 1 ||
+            t->width() != owner->desc_.Width || t->height() != owner->desc_.Height ||
+            t->pixelFormat() != owner->backbuffer_->texture()->pixelFormat()) return E_INVALIDARG;
+        pair->textures[i] = t;
+      }
+      if (!WMTFramePresentAdmit(pair->state, d->Generation, d->FrameId)) return DXGI_ERROR_WAS_STILL_DRAWING;
+      pair->admitted = true;
+      owner->frame_pair_ = std::move(pair);
+      return S_OK;
+    }
+  } frame_generation_ext_{this};
+  std::shared_ptr<FrameGenerationPresent> frame_pair_;
+#endif
 public:
   MTLD3D11SwapChain(
       IDXGIFactory1 *pFactory, MTLD3D11Device *pDevice, IMTLDXGIDevice *pDXGIDevice,
@@ -143,9 +240,13 @@ public:
       scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
     }
 
+    display_sync_ = Config::getInstance().getOption<Tristate>("d3d11.displaySync", Tristate::Auto);
+    bool initial_display_sync = (display_sync_ == Tristate::True);
+
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,
                                  pDevice->GetDXMTDevice().queue().cmd_library,
-                                 scale_factor, desc_.SampleDesc.Count));
+                                 scale_factor, desc_.SampleDesc.Count,
+                                 initial_display_sync));
 
     frame_latency = kSwapchainLatency;
     present_semaphore_ = CreateSemaphore(nullptr, frame_latency,
@@ -168,6 +269,7 @@ public:
 
     preferred_max_frame_rate =
         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
+    frame_limit_ = Config::getInstance().getOption<int>("d3d11.frameLimit", 0);
     wsi::WsiMode current_mode;
     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
         current_mode.refreshRate.denominator != 0 &&
@@ -206,6 +308,10 @@ public:
   };
 
   ~MTLD3D11SwapChain() {
+#ifdef __APPLE__
+    frame_pair_.reset();
+    if (presenter) WMTFramePresentReset(presenter->framePresentState(), UINT64_MAX);
+#endif
     device_context_->WaitUntilGPUIdle();
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
@@ -230,6 +336,13 @@ public:
       return S_OK;
     }
 
+#ifdef __APPLE__
+    if (riid == __uuidof(IMTLDXGIFrameGeneration)) {
+      *ppvObject = &frame_generation_ext_;
+      AddRef();
+      return S_OK;
+    }
+#endif
     if (logQueryInterfaceError(__uuidof(IDXGISwapChain1), riid)) {
       WARN("DXGISwapChain: Unknown interface query ", str::format(riid));
     }
@@ -480,6 +593,12 @@ public:
   STDMETHODCALLTYPE
   ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format,
                 UINT flags) final {
+#ifdef __APPLE__
+    {
+      std::lock_guard lock(device_->mutex);
+      frame_pair_.reset();
+    }
+#endif
     /* BufferCount ignored */
     if (Width == 0 || Height == 0) {
       wsi::getWindowSize(hWnd, &desc_.Width, &desc_.Height);
@@ -754,31 +873,75 @@ public:
     if (PresentFlags & DXGI_PRESENT_TEST)
       return hr;
 
+
     if (should_exit_fs)
       SetFullscreenState(FALSE, nullptr);
 
     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
 
     device_context_->PrepareFlush();
+#ifdef __APPLE__
+    if (frame_pair_) frame_pair_->active = !window_minimized && wsi::isForeground(hWnd);
+#endif
     if (hr == DXGI_STATUS_OCCLUDED) {
+#ifdef __APPLE__
+      frame_pair_.reset();
+#endif
       // flush commands without presenting
       device_context_->Commit();
       return hr;
     }
 
-    double vsync_duration =
-        std::max(SyncInterval * 1.0 /
-                     (preferred_max_frame_rate ? preferred_max_frame_rate
-                                               : init_refresh_rate_),
-                 preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0);
+    const bool display_sync_off = perfFlag(PerfFlag::DisplaySyncOff);
+    const UINT sync_interval = display_sync_off ? 0 : SyncInterval;
+    bool effective_display_sync = (SyncInterval != 0);
+    applyTristate(effective_display_sync, display_sync_);
+    if (display_sync_off)
+      effective_display_sync = false;
 
     auto &cmd_queue = device_->GetDXMTDevice().queue();
     auto chunk = cmd_queue.CurrentChunk();
-    chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
+#ifdef __APPLE__
+    WMTFramePresentSource(presenter->framePresentState(), frame_pair_ ? frame_pair_->generation : 0,
+      frame_pair_ ? frame_pair_->frame : cmd_queue.CurrentFrameSeq());
+#endif
+    bool generated_present = false;
+#ifdef __APPLE__
+    if (frame_pair_) {
+      generated_present = true;
+      frame_pair_->latency.fence = cmd_queue.FrameLatencyFence();
+      frame_pair_->latency.value = cmd_queue.CurrentFrameSeq();
+      frame_pair_->latency.fence->hold(frame_pair_->latency.value);
+    }
+#endif
+    // Ordinary SyncInterval == 1 relies on CAMetalLayer.displaySyncEnabled with
+    // plain presentDrawable: instead of double-pacing through
+    // presentDrawableAfterMinimumDuration. Keep minimum duration for
+    // SyncInterval > 1, explicit frame caps/limiters, and FG midpoint pacing.
+    const double refresh_rate =
+        preferred_max_frame_rate ? preferred_max_frame_rate : init_refresh_rate_;
+    const double cap_duration =
+        preferred_max_frame_rate ? 1.0 / preferred_max_frame_rate : 0.0;
+    const double interval_duration =
+        (sync_interval > 1 || (generated_present && sync_interval == 1 && effective_display_sync))
+            ? sync_interval * 1.0 / refresh_rate
+            : 0.0;
+    double vsync_duration = std::max(interval_duration, cap_duration);
+    const bool frame_limiter = perfFlag(PerfFlag::FrameLimiter);
+    const double limiter_interval = frame_limiter ? FrameLimiterInterval() : 0.0;
+    // present no sooner than the limiter cadence, so display pacing matches the app thread
+    vsync_duration = std::max(vsync_duration, limiter_interval);
+
+    // Ordinary frames retire at GPU completion; FG retires through its owning
+    // ticket after presentation feedback (or GPU-safe cancellation).
+    if (!generated_present) chunk->signal_frame_latency_fence_ = cmd_queue.CurrentFrameSeq();
     if (target_) {
       auto output = static_cast<MTLDXGIOutput *>(target_.ptr());
       presenter->changeGammaRamp(output->GetGammaRamp());
     }
+
+    presenter->changeDisplaySync(effective_display_sync);
+
     if constexpr (EnableMetalFX) {
       chunk->emitcc([
         this, vsync_duration, backbuffer = backbuffer_->texture(),
@@ -802,8 +965,15 @@ public:
         this, vsync_duration, state = presenter->synchronizeLayerProperties(),
         sync_state = SyncFrame(++presentation_count_),
         backbuffer = backbuffer_->texture()
+#ifdef __APPLE__
+        , pair = std::move(frame_pair_)
+#endif
       ](ArgumentEncodingContext &ctx) mutable {
-        ctx.present(backbuffer, presenter, vsync_duration, state.metadata);
+        ctx.present(backbuffer, presenter, vsync_duration, state.metadata
+#ifdef __APPLE__
+          , std::move(pair)
+#endif
+        );
         ReleaseSemaphore(present_semaphore_, 1, nullptr);
         this->UpdateStatistics(ctx.queue().statistics, ctx.currentFrameId());
       });
@@ -812,10 +982,26 @@ public:
 
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
-    cmd_queue.PresentBoundary();
+    cmd_queue.PresentBoundary(generated_present);
+
+    if (frame_limiter)
+      frame_limiter_.wait(limiter_interval, cmd_queue.CurrentFrameStatistics());
 
     return hr;
   };
+
+  /* Target interval of the frame limiter in seconds: d3d11.frameLimit, else
+     d3d11.preferredMaxFrameRate, else half the display refresh rate. */
+  double
+  FrameLimiterInterval() const {
+    if (frame_limit_ > 0)
+      return 1.0 / frame_limit_;
+    if (preferred_max_frame_rate > 0)
+      return 1.0 / preferred_max_frame_rate;
+    if (init_refresh_rate_ > 0 && init_refresh_rate_ < 1000)
+      return 2.0 / init_refresh_rate_;
+    return 1.0 / 30;
+  }
 
   void UpdateStatistics(const FrameStatisticsContainer& statistics, uint64_t frame_id) {
     hud.begin();
@@ -874,6 +1060,14 @@ public:
         std::min(frame.render_pass_optimized, 999u),
         std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u), std::min(frame.clear_pass_optimized, 99u)
     ));
+    {
+      // GPU work of a frame a few presents back is complete by now
+      auto &settled = statistics.at(frame_id - 4);
+      hud.printLine(std::format(
+          "GPU:{:5.1f} Lim:{:4.1f} {}", std::min(settled.gpu_time_ns / 1e6, 999.9),
+          std::min(average.limiter_interval.count() / 1000000.0, 99.9), perfFlagsString(perfFlags())
+      ));
+    }
     {
       /* scaler info */
       auto &info = frame.last_scaler_info;
@@ -1081,10 +1275,14 @@ private:
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   double init_refresh_rate_ = DBL_MAX;
   int preferred_max_frame_rate = 0;
+  int frame_limit_ = 0;
+  FrameLimiter frame_limiter_;
   HUDState hud;
   Rc<Presenter> presenter;
   ModeSetGuard modeset_guard_;
   dxmt::mutex mutex_;
+
+  Tristate display_sync_ = Tristate::Auto;
 
   bool handle_alt_tab_;
 

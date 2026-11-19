@@ -1,7 +1,10 @@
 winemetal_src = [
+  'frame_interpolation.c',
+  'frame_present.c',
   '../winemetal/winemetal_thunks.c',
   '../winemetal/unix/winemetal_unix.c',
   '../winemetal/unix/cache.c',
+  '../winemetal/unix/host_wsi.c',
 ]
 winemetal_link_depends = []
 
@@ -20,6 +23,8 @@ winemetal_dll = shared_library('winemetal', winemetal_src,
   c_args              : ['-ObjC', '-DDXMT_NATIVE=1'],
   link_args           : winemetal_ld_args,
   build_rpath         : '@loader_path/:@loader_path/../../',
+  install             : true,
+  install_dir         : windows_native_install_dir,
 )
 
 winemetal_dep = declare_dependency(

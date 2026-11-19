@@ -1,10 +1,15 @@
 #pragma once
 #include "Metal.hpp"
 #include "dxmt_command.hpp"
+#include "dxmt_texture.hpp"
 #include "rc/util_rc.hpp"
 #include "util_cpu_fence.hpp"
 #include "winemetal.h"
 #include <atomic>
+#ifdef __APPLE__
+#include "frame_present.h"
+#include "dxmt_frame_interpolation.hpp"
+#endif
 
 namespace dxmt {
 
@@ -23,11 +28,48 @@ struct DXMTGammaRamp {
   uint64_t version;
 };
 
+#ifdef __APPLE__
+struct FrameGenerationPresent {
+  // First member retires last, after native snapshots and admission ownership.
+  CpuFenceSignal latency;
+  WMT::Reference<WMT::Object> state;
+  std::array<Rc<Texture>, 2> textures;
+  std::array<WMT::Reference<WMT::Texture>, 2> snapshots;
+  std::shared_ptr<FrameInterpolationState> interpolation;
+  uint64_t generation = 0, frame = 0;
+  double delta = 0;
+  bool active = false, scheduled = false, admitted = false;
+  ~FrameGenerationPresent() {
+    if (admitted && !scheduled) WMTFramePresentCancel(state, generation, frame, 2);
+  }
+  static bool valid(void *p) {
+    auto &self = **static_cast<std::shared_ptr<FrameGenerationPresent> *>(p);
+    std::lock_guard lock(self.interpolation->mutex);
+    const auto &s = self.interpolation->status;
+    // Called only after the containing command buffer completes. The status
+    // completion handler may run later; queued identity plus encoding failure
+    // state avoids mistaking callback order for an unavailable output.
+    return s.generation == self.generation && s.failed_generation != self.generation && s.ready &&
+      s.queued_frame >= self.frame;
+  }
+  static void release(void *p) { delete static_cast<std::shared_ptr<FrameGenerationPresent> *>(p); }
+};
+#endif
+
 class Presenter : public RcObject {
 public:
   Presenter(
-      WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count
+      WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
+      bool default_display_sync = false
   );
+
+#ifdef __APPLE__
+  WMT::Object framePresentState() { return frame_present_state_; }
+  void deferFrameGeneration(WMT::CommandBuffer source, std::shared_ptr<FrameGenerationPresent> pair,
+      DXMTPresentMetadata metadata, double minimum);
+  void observe(WMT::MetalDrawable drawable, uint64_t frame) { WMTFramePresentObserve(frame_present_state_, drawable, frame); }
+#endif
+  bool changeDisplaySync(bool enabled);
 
   bool changeLayerProperties(
       WMTPixelFormat format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
@@ -74,6 +116,9 @@ public:
 private:
   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
 
+#ifdef __APPLE__
+  WMT::Reference<WMT::Object> frame_present_state_{WMTFramePresentCreate()};
+#endif
   WMT::Device device_;
   WMT::MetalLayer layer_;
   InternalCommandLibrary &lib_;

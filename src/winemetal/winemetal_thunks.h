@@ -194,7 +194,7 @@ struct unixcall_mtlcapturemanager_startcapture {
 
 struct unixcall_mtldevice_newfxtemporalscaler {
   obj_handle_t device;
-  struct WMTConstMemoryPointer info;
+  struct WMTMemoryPointer info;
   obj_handle_t ret;
 };
 
@@ -212,6 +212,7 @@ struct unixcall_mtlcommandbuffer_temporal_scale {
   obj_handle_t depth;
   obj_handle_t motion;
   obj_handle_t exposure;
+  obj_handle_t reactive_mask;
   obj_handle_t fence;
   struct WMTConstMemoryPointer props;
 };

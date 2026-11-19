@@ -15,8 +15,10 @@ SpatialScaler::decRef() {
 
 SpatialScaler::SpatialScaler(WMT::Device device, const WMTFXSpatialScalerInfo &info) {
   scaler_ = device.newSpatialScaler(info);
-  fence_ = device.newFence();
-};
+  for (size_t i = 0; i < kScalerFenceCount; ++i) {
+    fences_[i] = device.newFence();
+  }
+}
 
 void
 TemporalScaler::incRef() {
@@ -29,9 +31,18 @@ TemporalScaler::decRef() {
     delete this;
 }
 
-TemporalScaler::TemporalScaler(WMT::Device device, const WMTFXTemporalScalerInfo &info) {
+TemporalScaler::TemporalScaler(WMT::Device device, WMTFXTemporalScalerInfo &info) {
   scaler_ = device.newTemporalScaler(info);
-  fence_ = device.newFence();
+  if (scaler_) {
+    required_usage_.color = info.required_color_usage;
+    required_usage_.depth = info.required_depth_usage;
+    required_usage_.motion = info.required_motion_usage;
+    required_usage_.output = info.required_output_usage;
+    required_usage_.reactive_mask = info.required_reactive_mask_usage;
+  }
+  for (size_t i = 0; i < kScalerFenceCount; ++i) {
+    fences_[i] = device.newFence();
+  }
 }
 
 } // namespace dxmt

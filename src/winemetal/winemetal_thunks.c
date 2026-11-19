@@ -555,7 +555,7 @@ MTLCaptureManager_stopCapture(obj_handle_t mgr) {
 }
 
 WINEMETAL_API obj_handle_t
-MTLDevice_newTemporalScaler(obj_handle_t device, const struct WMTFXTemporalScalerInfo *info) {
+MTLDevice_newTemporalScaler(obj_handle_t device, struct WMTFXTemporalScalerInfo *info) {
   struct unixcall_mtldevice_newfxtemporalscaler params;
   params.device = device;
   WMT_MEMPTR_SET(params.info, info);
@@ -575,7 +575,8 @@ MTLDevice_newSpatialScaler(obj_handle_t device, const struct WMTFXSpatialScalerI
 WINEMETAL_API void
 MTLCommandBuffer_encodeTemporalScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t depth,
-    obj_handle_t motion, obj_handle_t exposure, obj_handle_t fence, const struct WMTFXTemporalScalerProps *props
+    obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive_mask, obj_handle_t fence,
+    const struct WMTFXTemporalScalerProps *props
 ) {
   struct unixcall_mtlcommandbuffer_temporal_scale params;
   params.cmdbuf = cmdbuf;
@@ -585,6 +586,7 @@ MTLCommandBuffer_encodeTemporalScale(
   params.depth = depth;
   params.motion = motion;
   params.exposure = exposure;
+  params.reactive_mask = reactive_mask;
   params.fence = fence;
   WMT_MEMPTR_SET(params.props, props);
   UNIX_CALL(58, &params);

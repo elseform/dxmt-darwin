@@ -1,6 +1,8 @@
 
 #include <algorithm>
+#include <atomic>
 #include "Metal.hpp"
+#include "log/log.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
 #include "util_likely.hpp"
@@ -8,7 +10,21 @@
 
 namespace dxmt {
 
-Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count) :
+namespace {
+/* nextDrawable() returns nil when the layer's drawable pool (at most 3) stays exhausted past
+ * its timeout. The frame is then dropped; count and report it so the loss is not silent. */
+void noteMissingDrawable() {
+  static std::atomic<uint64_t> count{0};
+  auto n = ++count;
+  if (n == 1 || (n & 0x3f) == 0)
+    WARN("CAMetalLayer returned no drawable; presentation dropped (", n, " total)");
+}
+} // namespace
+
+Presenter::Presenter(
+    WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count,
+    bool default_display_sync
+) :
     device_(device),
     layer_(layer),
     lib_(lib),
@@ -16,7 +32,7 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   layer_.getProps(layer_props_);
   layer_props_.device = device;
   layer_props_.opaque = true;
-  layer_props_.display_sync_enabled = false;
+  layer_props_.display_sync_enabled = default_display_sync;
   layer_props_.framebuffer_only = false; // how strangely setting it true results in worse performance
   layer_props_.contents_scale = layer_props_.contents_scale * scale_factor;
 
@@ -32,6 +48,21 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   texture_info.sample_count = 1;
   texture_info.array_length = 1;
   gamma_lut_texture_ = device.newTexture(texture_info);
+}
+
+bool
+Presenter::changeDisplaySync(bool enabled) {
+  if (layer_props_.display_sync_enabled == enabled)
+    return false;
+  layer_props_.display_sync_enabled = enabled;
+  // While a deferred change is pending (pso_valid cleared), layer_props_ also
+  // holds a new pixel format / drawable size that must not reach the layer
+  // before synchronizeLayerProperties() drains in-flight frames and rebuilds
+  // the present pipelines. That call pushes layer_props_ in full, including
+  // this flag.
+  if (pso_valid.test())
+    layer_.setProps(layer_props_);
+  return true;
 }
 
 bool
@@ -92,6 +123,13 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
       gamma_lut_rgba_[i * 4 + 2] = std::clamp(gamma_ramp->blue[i], 0.f, 1.f);
       gamma_lut_rgba_[i * 4 + 3] = 1.0f;
     }
+    // Deferred pairs retain their LUT version; a new ramp must not mutate it.
+    WMTTextureInfo lut_info{};
+    lut_info.type = WMTTextureType2D; lut_info.pixel_format = WMTPixelFormatRGBA32Float;
+    lut_info.usage = WMTTextureUsageShaderRead; lut_info.options = WMTResourceStorageModeShared;
+    lut_info.width = DXMT_GAMMA_CP_COUNT; lut_info.height = lut_info.depth = 1;
+    lut_info.mipmap_level_count = lut_info.sample_count = lut_info.array_length = 1;
+    gamma_lut_texture_ = device_.newTexture(lut_info);
     gamma_lut_texture_.replaceRegion(
           {0, 0, 0}, {DXMT_GAMMA_CP_COUNT, 1, 1}, 0, 0,
           gamma_lut_rgba_.data(),
@@ -150,14 +188,12 @@ Presenter::synchronizeLayerProperties() {
   return {metadata, ++frame_requested_, this};
 }
 
-WMT::MetalDrawable
-Presenter::encodeCommands(
-    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
-    std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
-    std::function<void(WMT::RenderCommandEncoder)> &&update_fences
-) {
-  auto drawable = layer_.nextDrawable();
-
+static void encodeConversion(WMT::CommandBuffer cmdbuf, WMT::MetalDrawable drawable,
+    WMT::Texture backbuffer, WMT::Texture gamma, WMT::RenderPipelineState blit,
+    WMT::RenderPipelineState scale, DXMTPresentMetadata metadata,
+    const std::function<void(WMT::RenderCommandEncoder)> &wait_fences,
+    const std::function<void(WMT::RenderCommandEncoder)> &update_fences) {
+  const double width = drawable.texture().width(), height = drawable.texture().height();
   WMTRenderPassInfo info;
   WMT::InitializeRenderPassInfo(info);
   info.colors[0].load_action = WMTLoadActionDontCare;
@@ -166,21 +202,67 @@ Presenter::encodeCommands(
   auto encoder = cmdbuf.renderCommandEncoder(info);
   wait_fences(encoder);
   encoder.setFragmentTexture(backbuffer, 0);
-  encoder.setFragmentTexture(gamma_lut_texture_, 1);
-
-  double width = layer_props_.drawable_width;
-  double height = layer_props_.drawable_height;
+  encoder.setFragmentTexture(gamma, 1);
 
   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
   if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
-    encoder.setRenderPipelineState(present_blit_);
+    encoder.setRenderPipelineState(blit);
   } else {
-    encoder.setRenderPipelineState(present_scale_);
+    encoder.setRenderPipelineState(scale);
   }
   encoder.setViewport({0, 0, width, height, 0, 1});
   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
   update_fences(encoder);
   encoder.endEncoding();
+}
+
+#ifdef __APPLE__
+struct DeferredFrameConversion {
+  std::shared_ptr<FrameGenerationPresent> pair;
+  WMT::Reference<WMT::MetalLayer> layer;
+  WMT::Reference<WMT::Texture> gamma;
+  WMT::Reference<WMT::RenderPipelineState> blit, scale;
+  DXMTPresentMetadata metadata;
+  static bool valid(void *p) {
+    return FrameGenerationPresent::valid(&static_cast<DeferredFrameConversion *>(p)->pair);
+  }
+  static void release(void *p) { delete static_cast<DeferredFrameConversion *>(p); }
+  static void encode(void *p, obj_handle_t buffer, obj_handle_t *real, obj_handle_t *generated) {
+    auto &s = *static_cast<DeferredFrameConversion *>(p);
+    auto convert = [&](WMT::Texture texture) -> obj_handle_t {
+      auto drawable = s.layer.nextDrawable();
+      if (!drawable) { noteMissingDrawable(); return 0; }
+      encodeConversion(WMT::CommandBuffer{buffer}, drawable, texture, s.gamma, s.blit, s.scale,
+        s.metadata, [](auto) {}, [](auto) {});
+      drawable.retain();
+      return drawable;
+    };
+    *real = convert(s.pair->snapshots[0]);
+    if (*real && s.pair->active && s.pair->snapshots[1])
+      *generated = convert(s.pair->snapshots[1]);
+  }
+};
+void Presenter::deferFrameGeneration(WMT::CommandBuffer source,
+    std::shared_ptr<FrameGenerationPresent> pair, DXMTPresentMetadata metadata, double minimum) {
+  auto owner = new DeferredFrameConversion{pair, layer_, gamma_lut_texture_, present_blit_, present_scale_, metadata};
+  pair->scheduled = true;
+  WMTFramePresentScheduleDeferred(pair->state, source, pair->generation, pair->frame,
+    pair->delta, minimum, pair->active, owner, DeferredFrameConversion::valid,
+    DeferredFrameConversion::release, DeferredFrameConversion::encode);
+}
+#endif
+
+WMT::MetalDrawable
+Presenter::encodeCommands(
+    WMT::CommandBuffer cmdbuf, WMT::Texture backbuffer, DXMTPresentMetadata metadata,
+    std::function<void(WMT::RenderCommandEncoder)> &&wait_fences,
+    std::function<void(WMT::RenderCommandEncoder)> &&update_fences
+) {
+  auto drawable = layer_.nextDrawable();
+  if (!drawable) { noteMissingDrawable(); return {}; }
+
+  encodeConversion(cmdbuf, drawable, backbuffer, gamma_lut_texture_, present_blit_, present_scale_,
+    metadata, wait_fences, update_fences);
 
   return drawable;
 }

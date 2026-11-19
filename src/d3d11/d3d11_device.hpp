@@ -8,6 +8,8 @@
 #include "dxmt_device.hpp"
 #include "dxmt_format.hpp"
 
+namespace dxmt { struct FrameInterpolationState; }
+
 struct MTL_GRAPHICS_PIPELINE_DESC;
 struct MTL_COMPUTE_PIPELINE_DESC;
 
@@ -20,10 +22,14 @@ DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
   virtual void SOGetTargetsWithOffsets(UINT NumBuffers, REFIID riid, void ** ppSOTargets, UINT *pOffsets) = 0;
   virtual HRESULT AcquireSync(ID3D11Resource *pResource, UINT64 Key, DWORD dwMilliseconds) = 0;
   virtual HRESULT ReleaseSync(ID3D11Resource *pResource, UINT64 Key) = 0;
+#ifdef __APPLE__
+  virtual std::shared_ptr<dxmt::FrameInterpolationState> GetFrameInterpolationState() = 0;
+#endif
 };
 
 namespace dxmt {
 
+class PipelineStore;
 class MTLCompiledGraphicsPipeline;
 class MTLCompiledComputePipeline;
 class MTLCompiledGeometryPipeline;
@@ -51,6 +57,8 @@ public:
   virtual HRESULT CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
                                              MTLCompiledTessellationMeshPipeline *
                                                  *ppPipeline) = 0;
+
+  virtual PipelineStore& GetPipelineStore() = 0;
 
   virtual bool IsTraced() = 0;
 

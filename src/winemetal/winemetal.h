@@ -828,7 +828,22 @@ struct WMTRenderPipelineInfo {
   uint8_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
   bool support_indirect_command_buffers;
-  uint8_t padding[5];
+  // Optional Metal vertex fetch, used by Metal Shader Converter vertex shaders.
+  // Attributes read vertex_buffer_index + their buffer: 0 steps per vertex,
+  // 1 steps per instance with instance_buffer_stride.
+  uint8_t num_vertex_attributes;
+  uint8_t padding[4];
+  uint32_t vertex_buffer_index;
+  uint32_t vertex_buffer_stride;
+  struct WMTConstMemoryPointer vertex_attributes; // struct WMTVertexAttributeInfo[num_vertex_attributes]
+  uint32_t instance_buffer_stride;
+};
+
+struct WMTVertexAttributeInfo {
+  uint32_t index;
+  enum WMTAttributeFormat format;
+  uint32_t offset;
+  uint32_t buffer; // 0: per vertex, 1: per instance
 };
 
 struct WMTMeshRenderPipelineInfo {
@@ -891,6 +906,9 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandCopyFromTextureToBufferWithBlitOption,
   WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
+  WMTBlitCommandPushDebugGroup,
+  WMTBlitCommandPopDebugGroup,
+  WMTBlitCommandInsertDebugSignpost,
 };
 
 enum WMTBlitOption : uint16_t {
@@ -904,6 +922,15 @@ struct wmtcmd_base {
   uint16_t type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
+};
+
+/* push/pop debug group and debug signpost, shared by blit, compute and render lists;
+   `label` is an NSString handle (unused for pop) */
+struct wmtcmd_debug_label {
+  uint16_t type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t label;
 };
 
 struct wmtcmd_blit_nop {
@@ -1069,6 +1096,9 @@ enum WMTComputeCommandType : uint16_t {
   WMTComputeCommandUpdateFence,
   WMTComputeCommandMemoryBarrier,
   WMTComputeCommandExecuteCommandsInBuffer,
+  WMTComputeCommandPushDebugGroup,
+  WMTComputeCommandPopDebugGroup,
+  WMTComputeCommandInsertDebugSignpost,
 };
 
 struct wmtcmd_compute_nop {
@@ -1229,6 +1259,9 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetBlendFactor,
   WMTRenderCommandSetStencilRef,
   WMTRenderCommandSetDepthStencilState,
+  WMTRenderCommandPushDebugGroup,
+  WMTRenderCommandPopDebugGroup,
+  WMTRenderCommandInsertDebugSignpost,
 };
 
 struct wmtcmd_render_nop {
@@ -1708,6 +1741,14 @@ struct WMTFXTemporalScalerInfo {
   bool auto_exposure;
   bool input_content_properties_enabled;
   bool requires_synchronous_initialization;
+  // WMTPixelFormatInvalid disables the reactive mask input.
+  enum WMTPixelFormat reactive_mask_format;
+  // Output: MTLTextureUsage masks required by the created scaler.
+  uint32_t required_color_usage;
+  uint32_t required_depth_usage;
+  uint32_t required_motion_usage;
+  uint32_t required_output_usage;
+  uint32_t required_reactive_mask_usage;
 };
 
 struct WMTFXSpatialScalerInfo {
@@ -1719,7 +1760,7 @@ struct WMTFXSpatialScalerInfo {
   uint32_t output_height;
 };
 
-WINEMETAL_API obj_handle_t MTLDevice_newTemporalScaler(obj_handle_t device, const struct WMTFXTemporalScalerInfo *info);
+WINEMETAL_API obj_handle_t MTLDevice_newTemporalScaler(obj_handle_t device, struct WMTFXTemporalScalerInfo *info);
 
 WINEMETAL_API obj_handle_t MTLDevice_newSpatialScaler(obj_handle_t device, const struct WMTFXSpatialScalerInfo *info);
 
@@ -1737,7 +1778,8 @@ struct WMTFXTemporalScalerProps {
 
 WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(
     obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t depth,
-    obj_handle_t motion, obj_handle_t exposure, obj_handle_t fence, const struct WMTFXTemporalScalerProps *props
+    obj_handle_t motion, obj_handle_t exposure, obj_handle_t reactive_mask, obj_handle_t fence,
+    const struct WMTFXTemporalScalerProps *props
 );
 
 WINEMETAL_API void MTLCommandBuffer_encodeSpatialScale(
