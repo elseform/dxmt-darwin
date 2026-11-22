@@ -5343,18 +5343,6 @@ class MTLD3D11ContextExt : public IMTLD3D11ContextExt5 {
     Rc<Texture> mv_downscaled;
     Rc<Texture> depth_cropped;
   };
-  class CachedSpatialScaler {
-  public:
-    WMTPixelFormat color_pixel_format;
-    WMTPixelFormat output_pixel_format;
-    uint32_t input_width;
-    uint32_t input_height;
-    uint32_t output_width;
-    uint32_t output_height;
-    bool failed = false;
-    uint64_t last_used = 0;
-    Rc<SpatialScaler> scaler;
-  };
   // Scalers are bounded: creation is synchronous and each owns textures. The
   // oldest entry is dropped on insertion; submitted work and the active link hold
   // their own references, so GPU consumers retire it safely.
@@ -5856,85 +5844,9 @@ public:
     return S_OK;
   }
 
-  HRESULT STDMETHODCALLTYPE SpatialUpscale(const MTL_SPATIAL_UPSCALE_D3D11_DESC *pDesc) final {
-    if (!pDesc || !pDesc->Color || !pDesc->Output)
-      return E_INVALIDARG;
-    if (!ctx_->device->GetMTLDevice().supportsFXSpatialScaler()) {
-      ERR("SpatialUpscale: MetalFX spatial scaler unsupported on this device");
-      return E_FAIL;
-    }
-    Rc<Texture> input, output;
-    if (!(input = static_cast<D3D11ResourceCommon *>(pDesc->Color)->texture()))
-      return E_INVALIDARG;
-    if (!(output = static_cast<D3D11ResourceCommon *>(pDesc->Output)->texture()))
-      return E_INVALIDARG;
-    if (input.ptr() == output.ptr() || input->sampleCount() != 1 || output->sampleCount() != 1 ||
-        input->width() == 0 || input->height() == 0 || output->width() < input->width() ||
-        output->height() < input->height()) {
-      ERR("SpatialUpscale: invalid layout ", input->width(), "x", input->height(), " samples=", input->sampleCount(),
-          " -> ", output->width(), "x", output->height(), " samples=", output->sampleCount());
-      return E_INVALIDARG;
-    }
-
-    Rc<SpatialScaler> scaler;
-    for (CachedSpatialScaler &entry : spatial_scaler_cache_) {
-      if (input->width() != entry.input_width || input->height() != entry.input_height ||
-          output->width() != entry.output_width || output->height() != entry.output_height ||
-          input->pixelFormat() != entry.color_pixel_format || output->pixelFormat() != entry.output_pixel_format)
-        continue;
-      entry.last_used = ctx_->ctx_state.cmd_queue.CurrentFrameSeq();
-      if (entry.failed)
-        return E_FAIL;
-      scaler = entry.scaler;
-      break;
-    }
-    if (!scaler) {
-      EvictLeastRecentlyUsed(spatial_scaler_cache_);
-      CachedSpatialScaler entry;
-      entry.last_used = ctx_->ctx_state.cmd_queue.CurrentFrameSeq();
-      entry.color_pixel_format = input->pixelFormat();
-      entry.output_pixel_format = output->pixelFormat();
-      entry.input_width = input->width();
-      entry.input_height = input->height();
-      entry.output_width = output->width();
-      entry.output_height = output->height();
-      WMTFXSpatialScalerInfo info;
-      info.color_format = entry.color_pixel_format;
-      info.output_format = entry.output_pixel_format;
-      info.input_width = entry.input_width;
-      info.input_height = entry.input_height;
-      info.output_width = entry.output_width;
-      info.output_height = entry.output_height;
-      entry.scaler = new SpatialScaler(ctx_->device->GetMTLDevice(), info);
-      if (!entry.scaler->scaler()) {
-        ERR("SpatialUpscale: MetalFX spatial scaler creation failed for ", input->width(), "x", input->height(), " -> ",
-            output->width(), "x", output->height(), " fmt=", input->pixelFormat(), "/", output->pixelFormat(),
-            "; not retrying this configuration");
-        entry.scaler = {};
-        entry.failed = true;
-        spatial_scaler_cache_.push_back(std::move(entry));
-        return E_FAIL;
-      }
-      Logger::info(str::format(
-          "SpatialUpscale: ", input->width(), "x", input->height(), " -> ", output->width(), "x", output->height(),
-          " fmt=", input->pixelFormat(), "/", output->pixelFormat()));
-      scaler = entry.scaler;
-      spatial_scaler_cache_.push_back(std::move(entry));
-    }
-
-    ctx_->InvalidateCurrentPass();
-    active_temporal_scaler_ = nullptr;
-    ctx_->EmitOP([input = std::move(input), output = std::move(output), scaler = std::move(scaler)](
-                     ArgumentEncodingContext &enc) mutable {
-      auto &scaler_info = enc.currentFrameStatistics().last_scaler_info;
-      scaler_info.type = ScalerType::Spatial;
-      scaler_info.input_width = input->width();
-      scaler_info.input_height = input->height();
-      scaler_info.output_width = output->width();
-      scaler_info.output_height = output->height();
-      enc.upscale(input, output, scaler);
-    });
-    return S_OK;
+  HRESULT STDMETHODCALLTYPE SpatialUpscale(const MTL_SPATIAL_UPSCALE_D3D11_DESC *) final {
+    // Reserved interface slot inherited by temporal capture and frame interpolation.
+    return E_NOTIMPL;
   }
 
   struct MSCPipeline {
@@ -6677,7 +6589,7 @@ public:
     case MTL_FEATURE_METALFX_SPATIAL_SCALER: {
       if (FeatureSupportDataSize != sizeof(BOOL))
         return E_INVALIDARG;
-      *reinterpret_cast<BOOL *>(pFeatureSupportData) = ctx_->device->GetMTLDevice().supportsFXSpatialScaler();
+      *reinterpret_cast<BOOL *>(pFeatureSupportData) = FALSE;
       return S_OK;
     }
     case MTL_FEATURE_METALFX_TEMPORAL_SCALER: {
@@ -6704,7 +6616,6 @@ private:
   MTLD3D11DeviceContextImplBase<ContextInternalState> *ctx_;
   bool capture_next_temporal_ = false;
   std::vector<CachedTemporalScaler> scaler_cache_;
-  std::vector<CachedSpatialScaler> spatial_scaler_cache_;
   std::unordered_map<uint64_t, std::shared_ptr<MSCPipeline>> msc_pipelines_;
   uint64_t next_msc_pipeline_ = 1;
   Rc<TemporalScaler> active_temporal_scaler_;

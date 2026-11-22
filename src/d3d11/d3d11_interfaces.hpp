@@ -57,9 +57,7 @@ struct MTL_SPATIAL_UPSCALE_D3D11_DESC {
 };
 
 DEFINE_COM_INTERFACE("5d8b3f0c-6a2e-4c1f-9b47-2e0a8c91f6d3", IMTLD3D11ContextExt2) : public IMTLD3D11ContextExt1 {
-  // Scales Color into Output with MetalFX Spatial on the context's own command
-  // stream. Returns E_FAIL with no GPU work submitted when the device lacks the
-  // scaler, the textures are unsupported, or scaler creation fails.
+  // Reserved for ABI compatibility. Scene-level spatial scaling is unavailable.
   virtual HRESULT STDMETHODCALLTYPE SpatialUpscale(const MTL_SPATIAL_UPSCALE_D3D11_DESC *pDesc) = 0;
 };
 
