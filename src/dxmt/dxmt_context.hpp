@@ -776,6 +776,7 @@ public:
       Rc<Texture> &&texture, uint64_t viewId, unsigned arrayLength, unsigned flag, float depth, uint8_t stencil
   );
   void resolveTexture(Rc<Texture> &&src, TextureViewKey src_view, Rc<Texture> &&dst, TextureViewKey dst_view);
+  void discardLastRenderAttachment(const Rc<Texture> &texture, uint64_t viewId, bool is_dsv, uint8_t planar_flags);
 
   RenderEncoderData *startRenderPass(
       uint8_t dsv_planar_flags, uint8_t dsv_readonly_flags, uint8_t render_target_count, uint64_t argument_buffer_size
@@ -927,6 +928,18 @@ public:
   }
 
   void
+  setCaptureActive(bool active) {
+    capture_active_ = active;
+  }
+
+  std::optional<AsyncPresentTask>
+  takeAsyncPresent() {
+    auto task = std::move(async_present_);
+    async_present_.reset();
+    return task;
+  }
+
+  void
   setIntrapassBarrierControl(uint64_t control_bits) {
     intrapass_barrier_control_bits_ = control_bits;
   }
@@ -1051,6 +1064,8 @@ private:
   uint64_t barrier_index_ = 0;
 
   uint64_t intrapass_barrier_control_bits_ = 0;
+  bool capture_active_ = false;
+  std::optional<AsyncPresentTask> async_present_;
 
   CommandQueue& queue_;
 };

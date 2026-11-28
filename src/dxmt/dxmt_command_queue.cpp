@@ -191,6 +191,7 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
            " initializer_seq=", chunk.resource_initializer_event_id, " monotonic_ns=", texture_upload::timestamp());
     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
   }
+  this->argument_encoding_ctx.setCaptureActive(temporal_capture_started || capture_state.isCapturing());
   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
   cmdbuf.commit();
   if (temporal_capture_started) {
@@ -237,13 +238,20 @@ CommandQueue::WaitForFinishThread() {
     if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
       chunk.attached_cmdbuf.waitUntilCompleted();
     }
-    if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+    const bool cmdbuf_error = (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError);
+    if (cmdbuf_error) {
       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
     } else {
       uint64_t gpu_start = chunk.attached_cmdbuf.gpuStartTime();
       uint64_t gpu_end = chunk.attached_cmdbuf.gpuEndTime();
       if (gpu_end > gpu_start)
         statistics.at(chunk.frame_).gpu_time_ns += gpu_end - gpu_start;
+    }
+    if (chunk.async_present.has_value()) {
+      if (cmdbuf_error)
+        chunk.async_present->cancel();
+      else
+        chunk.async_present->submit();
     }
     if (auto logs = chunk.attached_cmdbuf.logs()) {
       for (auto &log : logs.elements()) {

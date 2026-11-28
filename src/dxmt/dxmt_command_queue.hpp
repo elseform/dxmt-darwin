@@ -120,6 +120,7 @@ public:
     attached_cmdbuf = cmdbuf;
     auto t1 = clock::now();
     readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
+    async_present = enc.takeAsyncPresent();
     auto t2 = clock::now();
     statistics.encode_prepare_interval += (t1 - t0);
     statistics.encode_flush_interval += (t2 - t1);
@@ -130,6 +131,7 @@ public:
   uint64_t frame_;
   uint64_t signal_frame_latency_fence_;
   QueryReadbacks readback;
+  std::optional<AsyncPresentTask> async_present;
   uint64_t resource_initializer_event_id;
   bool capture_temporal = false;
 
@@ -150,6 +152,7 @@ public:
     capture_temporal = false;
     signal_frame_latency_fence_ = ~0ull;
     readback = {};
+    async_present.reset();
     list_enc.reset();
     ref_tracker.clear();
     attached_cmdbuf = nullptr;

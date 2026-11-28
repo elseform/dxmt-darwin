@@ -720,6 +720,8 @@ public:
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewUint(D3D11UnorderedAccessView *pUAV, const UINT Values[4]) {
+    if (auto tex = pUAV->texture())
+      InvalidateDiscardedTexture(tex.ptr());
     InvalidateCurrentPass(true);
     SwitchToComputeEncoder();
     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
@@ -790,6 +792,8 @@ public:
   void
   STDMETHODCALLTYPE
   ClearUnorderedAccessViewFloat(D3D11UnorderedAccessView *pUAV, const FLOAT Values[4])  {
+    if (auto tex = pUAV->texture())
+      InvalidateDiscardedTexture(tex.ptr());
     InvalidateCurrentPass(true);
     SwitchToComputeEncoder();
     D3D11_UNORDERED_ACCESS_VIEW_DESC desc;
@@ -875,6 +879,8 @@ public:
         }
         return ClearRenderTargetView(rtv, Color);
       }
+      if (auto tex = rtv->texture())
+        InvalidateDiscardedTexture(tex.ptr());
       InvalidateCurrentPass(true);
       EmitST([texture = rtv->texture(), view = rtv->viewId(), plane = rtv->description().DepthPlane](ArgumentEncodingContext &enc) {
         enc.clear_rt_cmd.begin(texture, view, plane);
@@ -916,6 +922,8 @@ public:
         }
         return ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, color[0], 0);
       }
+      if (auto tex = dsv->texture())
+        InvalidateDiscardedTexture(tex.ptr());
       InvalidateCurrentPass(true);
       EmitST([texture = dsv->texture(), view = dsv->viewId()](ArgumentEncodingContext &enc) {
         enc.clear_rt_cmd.begin(texture, view, 0, D3D11_CLEAR_DEPTH);
@@ -986,6 +994,8 @@ public:
       if (desc.ViewDimension == D3D11_SRV_DIMENSION_BUFFER || desc.ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX) {
         return;
       }
+      if (auto tex = srv->texture())
+        InvalidateDiscardedTexture(tex.ptr());
       SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
       EmitOP([tex = srv->texture(), viewId = srv->viewId()](ArgumentEncodingContext &enc) {
         // workaround: mipmap generation of a8unorm is borked, so use a r8unorm view
@@ -1040,8 +1050,11 @@ public:
       return;
     }
     InvalidateCurrentPass();
+    auto dst_tex = static_cast<D3D11ResourceCommon *>(pDstResource)->texture();
+    if (dst_tex)
+      InvalidateDiscardedTexture(dst_tex.ptr());
     EmitOP([src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture(),
-            dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture(),
+            dst = std::move(dst_tex),
             dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
             dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
             format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
@@ -1305,7 +1318,44 @@ public:
   void
   STDMETHODCALLTYPE
   DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects, UINT NumRects) override {
-    ERR_ONCE("Not implemented");
+    if (!pResourceView || (NumRects && !pRects) || NumRects)
+      return;
+    std::lock_guard<mutex_t> lock(mutex);
+
+    if (auto rtv_com = com_cast<ID3D11RenderTargetView>(pResourceView)) {
+      auto *rtv = static_cast<D3D11RenderTargetView *>(rtv_com.ptr());
+      auto tex = rtv->texture();
+      if (!tex)
+        return;
+      for (unsigned i = 0; i < state_.OutputMerger.NumRTVs; i++) {
+        if (state_.OutputMerger.RTVs[i].ptr() == rtv) {
+          InvalidateCurrentPass();
+          break;
+        }
+      }
+      MarkViewDiscarded(tex, rtv->viewId());
+      EmitOP([tex = std::move(tex), view = rtv->viewId()](ArgumentEncodingContext &enc) {
+        enc.discardLastRenderAttachment(tex, view, false, 0);
+      });
+      return;
+    }
+
+    if (auto dsv_com = com_cast<ID3D11DepthStencilView>(pResourceView)) {
+      auto *dsv = static_cast<D3D11DepthStencilView *>(dsv_com.ptr());
+      auto tex = dsv->texture();
+      if (!tex)
+        return;
+      const uint8_t planar_flags = DepthStencilPlanarFlags(dsv->pixelFormat());
+      const uint8_t writable_flags = planar_flags & ~uint8_t(dsv->readonlyFlags());
+      if (!writable_flags)
+        return;
+      if (state_.OutputMerger.DSV.ptr() == dsv)
+        InvalidateCurrentPass();
+      MarkViewDiscarded(tex, dsv->viewId());
+      EmitOP([tex = std::move(tex), view = dsv->viewId(), writable_flags](ArgumentEncodingContext &enc) {
+        enc.discardLastRenderAttachment(tex, view, true, writable_flags);
+      });
+    }
   }
 #pragma endregion
 
@@ -4008,6 +4058,8 @@ public:
   CopyTexture(TextureCopyCommand &&cmd) {
     if (cmd.Invalid)
       return;
+    if (auto dst_tex = GetTexture(cmd.pDst))
+      InvalidateDiscardedTexture(dst_tex.ptr());
     if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) != (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)) {
       if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
         return CopyTextureFromCompressed(std::move(cmd));
@@ -4314,6 +4366,7 @@ public:
     std::lock_guard<mutex_t> lock(mutex);
 
     if (auto dst = GetTexture(cmd.pDst)) {
+      InvalidateDiscardedTexture(dst.ptr());
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
       auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
@@ -4479,10 +4532,13 @@ public:
   void
   ClearRenderTargetView(D3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4]) {
     InvalidateCurrentPass();
+    auto tex = pRenderTargetView->texture();
+    if (tex)
+      InvalidateDiscardedTexture(tex.ptr());
     auto clear_color = WMTClearColor{ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
     auto &props = pRenderTargetView->description();
 
-    EmitOP([texture = pRenderTargetView->texture(), view = pRenderTargetView->viewId(),
+    EmitOP([texture = std::move(tex), view = pRenderTargetView->viewId(),
           clear_color = std::move(clear_color), array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) mutable {
       enc.clearColor(forward_rc(texture), view, array_length, clear_color);
     });
@@ -4493,9 +4549,12 @@ public:
     if (ClearFlags == 0)
       return;
     InvalidateCurrentPass();
+    auto tex = pDepthStencilView->texture();
+    if (tex)
+      InvalidateDiscardedTexture(tex.ptr());
     auto &props = pDepthStencilView->description();
 
-    EmitOP([texture = pDepthStencilView->texture(), view = pDepthStencilView->viewId(),
+    EmitOP([texture = std::move(tex), view = pDepthStencilView->viewId(),
           renamable = pDepthStencilView->renamable(), array_length = props.RenderTargetArrayLength,
           ClearFlags = ClearFlags & 0b11, Depth, Stencil](ArgumentEncodingContext &enc) mutable {
       if (renamable.ptr() && ClearFlags == DepthStencilPlanarFlags(texture->pixelFormat())) {
@@ -4556,6 +4615,7 @@ public:
         UINT RenderTargetIndex;
         UINT DepthPlane;
         WMTPixelFormat PixelFormat = WMTPixelFormatInvalid;
+        bool Discard = false;
       };
 
       uint32_t effective_render_target = 0;
@@ -4566,7 +4626,11 @@ public:
         auto &rtv = state_.OutputMerger.RTVs[i];
         if (rtv) {
           auto props = rtv->description();
-          rtvs[i] = {rtv->texture(), rtv->viewId(), i, props.DepthPlane, rtv->pixelFormat()};
+          auto tex = rtv->texture();
+          const bool discard = tex && ConsumeDiscardedView(tex.ptr(), rtv->viewId());
+          if (tex)
+            InvalidateDiscardedTexture(tex.ptr());
+          rtvs[i] = {std::move(tex), rtv->viewId(), i, props.DepthPlane, rtv->pixelFormat(), discard};
           D3D11_ASSERT(rtv->pixelFormat() != WMTPixelFormatInvalid);
           effective_render_target++;
         } else {
@@ -4578,6 +4642,7 @@ public:
         uint64_t viewId{};
         WMTPixelFormat PixelFormat = WMTPixelFormatInvalid;
         unsigned ReadOnlyFlags{};
+        bool Discard = false;
       };
       // auto &dsv = state_.OutputMerger.DSV;
       DEPTH_STENCIL_STATE dsv_info;
@@ -4590,6 +4655,10 @@ public:
         dsv_info.viewId = state_.OutputMerger.DSV->viewId();
         dsv_info.PixelFormat = state_.OutputMerger.DSV->pixelFormat();
         dsv_info.ReadOnlyFlags =  state_.OutputMerger.DSV->readonlyFlags();
+        if (dsv_info.Texture) {
+          dsv_info.Discard = ConsumeDiscardedView(dsv_info.Texture.ptr(), dsv_info.viewId);
+          InvalidateDiscardedTexture(dsv_info.Texture.ptr());
+        }
       } else if (effective_render_target == 0) {
         if (!state_.OutputMerger.UAVs.any_bound()) {
           DEBUG("No rendering attachment or uav is bounded");
@@ -4626,7 +4695,7 @@ public:
           auto &color = info.colors[rtv.RenderTargetIndex];
           color.attachment = ctx.access<PipelineStage::Pixel>(rtv.Texture, rtv.viewId, ResourceAccess::ReadWrite);
           color.depth_plane = rtv.DepthPlane;
-          color.load_action = WMTLoadActionLoad;
+          color.load_action = rtv.Discard ? WMTLoadActionDontCare : WMTLoadActionLoad;
           color.store_action = WMTStoreActionStore;
           info.tile_barrier_pso_key.color_formats[rtv.RenderTargetIndex] = rtv.PixelFormat;
         };
@@ -4637,14 +4706,14 @@ public:
           if (dsv_planar_flags & 1) {
             auto &depth = info.depth;
             depth.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            depth.load_action = WMTLoadActionLoad;
+            depth.load_action = (dsv.Discard && !(dsv.ReadOnlyFlags & 1)) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             depth.store_action = WMTStoreActionStore;
           }
 
           if (dsv_planar_flags & 2) {
             auto &stencil = info.stencil;
             stencil.attachment = ctx.access<PipelineStage::Pixel>(dsv.Texture, dsv.viewId, access_flag);
-            stencil.load_action = WMTLoadActionLoad;
+            stencil.load_action = (dsv.Discard && !(dsv.ReadOnlyFlags & 2)) ? WMTLoadActionDontCare : WMTLoadActionLoad;
             stencil.store_action = WMTStoreActionStore;
           }
         }
@@ -5089,6 +5158,7 @@ public:
       });
     }
     dirty_state.clrAll();
+    InvalidateBoundUAVs(state_.OutputMerger.UAVs);
     if (cmdbuf_state == CommandBufferState::TessellationRenderPipelineReady) {
       UploadShaderStageResourceBinding<PipelineStage::Vertex, PipelineKind::Tessellation>();
       UploadShaderStageResourceBinding<PipelineStage::Pixel, PipelineKind::Tessellation>();
@@ -5150,6 +5220,7 @@ public:
     if (!FinalizeCurrentComputePipeline()) {
       return false;
     }
+    InvalidateBoundUAVs(state_.ComputeStageUAV.UAVs);
     UploadShaderStageResourceBinding<PipelineStage::Compute, PipelineKind::Ordinary>();
     return true;
   }
@@ -5254,6 +5325,7 @@ public:
 
   void ResetEncodingContextState() {
     InvalidateCurrentPass(true);
+    discarded_views_.clear();
     // TODO: optimize by clearing only bound resource
     EmitST([](ArgumentEncodingContext& enc) {
       enc.clearState();
@@ -5289,7 +5361,54 @@ public:
 #pragma endregion
 
 protected:
+  struct DiscardedViewEntry {
+    Rc<Texture> texture;
+    uint64_t view_id;
+  };
+
+  void MarkViewDiscarded(const Rc<Texture> &texture, uint64_t view_id) {
+    for (const auto &entry : discarded_views_) {
+      if (entry.texture.ptr() == texture.ptr() && entry.view_id == view_id)
+        return;
+    }
+    discarded_views_.push_back({texture, view_id});
+  }
+
+  bool ConsumeDiscardedView(const Texture *texture, uint64_t view_id) {
+    for (size_t i = 0; i < discarded_views_.size(); i++) {
+      if (discarded_views_[i].texture.ptr() == texture && discarded_views_[i].view_id == view_id) {
+        discarded_views_[i] = std::move(discarded_views_.back());
+        discarded_views_.pop_back();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void InvalidateDiscardedTexture(const Texture *texture) {
+    for (size_t i = 0; i < discarded_views_.size();) {
+      if (discarded_views_[i].texture.ptr() == texture) {
+        discarded_views_[i] = std::move(discarded_views_.back());
+        discarded_views_.pop_back();
+      } else {
+        i++;
+      }
+    }
+  }
+
+  void InvalidateBoundUAVs(UAVBindingSet &uavs) {
+    if (discarded_views_.empty() || !uavs.any_bound())
+      return;
+    for (unsigned i = 0; i < 64; i++) {
+      if (uavs.test_bound(i)) {
+        if (auto tex = uavs[i].View->texture())
+          InvalidateDiscardedTexture(tex.ptr());
+      }
+    }
+  }
+
   D3D11ContextState state_;
+  std::vector<DiscardedViewEntry> discarded_views_;
   D3D11UserDefinedAnnotation annotation_;
   std::unordered_map<const WCHAR *, obj_handle_t> debug_labels_;
   MTLD3D11ContextExt<ContextInternalState> ext_;
@@ -6124,7 +6243,7 @@ public:
 
   template <PipelineStage Stage>
   static void
-  EncodeMSCTable(ArgumentEncodingContext &enc, std::vector<MSCResource> &resources, uint64_t offset) {
+  EncodeMSCTable(ArgumentEncodingContext &enc, std::span<MSCResource> resources, uint64_t offset) {
     auto table = enc.getMappedArgumentBuffer<uint64_t>(offset);
     for (auto &r : resources) {
       uint64_t *entry = table + r.binding.Offset / 8;
@@ -6318,12 +6437,21 @@ public:
     // are carried into the MSC pass as they are, including for depth-only
     // draws that only test depth, write stencil or count for a query.
 
-    std::vector<MSCResource> vs_resources, ps_resources;
+    struct MSCScratchGuard {
+      std::vector<MSCResource> &vs;
+      std::vector<MSCResource> &ps;
+      ~MSCScratchGuard() {
+        vs.clear();
+        ps.clear();
+      }
+    } msc_scratch_guard{msc_vs_scratch_, msc_ps_scratch_};
+    msc_vs_scratch_.clear();
+    msc_ps_scratch_.clear();
     UINT resource_slot = 0;
     const char *resource_error =
-        CollectMSCResources<PipelineStage::Vertex>(pipeline->bindings[0], vs_resources, resource_slot);
+        CollectMSCResources<PipelineStage::Vertex>(pipeline->bindings[0], msc_vs_scratch_, resource_slot);
     DXMT_MSC_REJECT(resource_error, "vertex slot %u: %s", resource_slot, resource_error)
-    resource_error = CollectMSCResources<PipelineStage::Pixel>(pipeline->bindings[1], ps_resources, resource_slot);
+    resource_error = CollectMSCResources<PipelineStage::Pixel>(pipeline->bindings[1], msc_ps_scratch_, resource_slot);
     DXMT_MSC_REJECT(resource_error, "pixel slot %u: %s", resource_slot, resource_error)
 
     auto &vp = state.Rasterizer.viewports[0];
@@ -6390,6 +6518,13 @@ public:
     // every 33 draws, storing the G-buffer or shadow map out of tile memory.
     if (!ctx_->OpenMSCRenderPass())
       return E_FAIL;
+    const size_t vs_resource_count = msc_vs_scratch_.size();
+    const size_t ps_resource_count = msc_ps_scratch_.size();
+    auto msc_resources = ctx_->template AllocateCommandData<MSCResource>(vs_resource_count + ps_resource_count);
+    for (size_t i = 0; i < vs_resource_count; ++i)
+      msc_resources[i] = std::move(msc_vs_scratch_[i]);
+    for (size_t i = 0; i < ps_resource_count; ++i)
+      msc_resources[vs_resource_count + i] = std::move(msc_ps_scratch_[i]);
     const uint64_t ps_table = (pipeline->table_size[0] + 63) & ~63ull;
     const uint64_t table_bytes = ps_table + pipeline->table_size[1];
     const uint64_t table_base = table_bytes ? ctx_->PreAllocateArgumentBuffer(table_bytes, 64) : 0;
@@ -6401,8 +6536,8 @@ public:
     ctx_->EmitOP([pipeline = std::move(pipeline), pso = std::move(pso), scissor,
                   blend_factor = std::array<float, 4>{om.BlendFactor[0], om.BlendFactor[1], om.BlendFactor[2],
                                                       om.BlendFactor[3]},
-                  vs_resources = std::move(vs_resources),
-                  ps_resources = std::move(ps_resources), msc_rasterizer, msc_label,
+                  msc_resources = std::move(msc_resources), vs_resource_count,
+                  msc_rasterizer, msc_label,
                   msc_depth_state = std::move(msc_depth_state), stencil_ref = om.StencilRef,
                   viewport = WMTViewport{vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height, vp.MinDepth, vp.MaxDepth},
                   vertices = vb[0].Buffer->buffer(), vertex_offset = vb[0].Offset,
@@ -6480,8 +6615,9 @@ public:
       last.valid = kMSCStatePSO | kMSCStateRasterizer | kMSCStateDepthStencil | kMSCStateBlend |
                    kMSCStateViewport | kMSCStateScissor | kMSCStateVisibility;
 
-      EncodeMSCTable<PipelineStage::Vertex>(enc, vs_resources, table_base + vs_table);
-      EncodeMSCTable<PipelineStage::Pixel>(enc, ps_resources, table_base + ps_table);
+      auto res_span = msc_resources.span();
+      EncodeMSCTable<PipelineStage::Vertex>(enc, res_span.subspan(0, vs_resource_count), table_base + vs_table);
+      EncodeMSCTable<PipelineStage::Pixel>(enc, res_span.subspan(vs_resource_count), table_base + ps_table);
       // Vertex slot 2 is also DXMT's vertex-buffer table. Both draws use this
       // pass's argument buffer, so a later offset-only update stays valid.
       auto argbuf = enc.getFinalArgumentBuffer();
@@ -6614,6 +6750,8 @@ public:
 private:
 
   MTLD3D11DeviceContextImplBase<ContextInternalState> *ctx_;
+  std::vector<MSCResource> msc_vs_scratch_;
+  std::vector<MSCResource> msc_ps_scratch_;
   bool capture_next_temporal_ = false;
   std::vector<CachedTemporalScaler> scaler_cache_;
   std::unordered_map<uint64_t, std::shared_ptr<MSCPipeline>> msc_pipelines_;

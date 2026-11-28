@@ -5,6 +5,7 @@
 #include "log/log.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
+#include "util_env.hpp"
 #include "util_likely.hpp"
 
 
@@ -28,7 +29,8 @@ Presenter::Presenter(
     device_(device),
     layer_(layer),
     lib_(lib),
-    sample_count_(sample_count) {
+    sample_count_(sample_count),
+    display_sync_enabled_(default_display_sync) {
   layer_.getProps(layer_props_);
   layer_props_.device = device;
   layer_props_.opaque = true;
@@ -50,11 +52,25 @@ Presenter::Presenter(
   gamma_lut_texture_ = device.newTexture(texture_info);
 }
 
+Presenter::~Presenter() {
+  waitForAsyncPresents();
+  {
+    std::lock_guard lock(async_mutex_);
+    async_stopping_ = true;
+  }
+  async_cv_.notify_all();
+  if (async_present_thread_.joinable())
+    async_present_thread_.join();
+}
+
 bool
 Presenter::changeDisplaySync(bool enabled) {
   if (layer_props_.display_sync_enabled == enabled)
     return false;
+  if (pso_valid.test())
+    waitForAsyncPresents();
   layer_props_.display_sync_enabled = enabled;
+  display_sync_enabled_.store(enabled, std::memory_order_release);
   // While a deferred change is pending (pso_valid cleared), layer_props_ also
   // holds a new pixel format / drawable size that must not reach the layer
   // before synchronizeLayerProperties() drains in-flight frames and rebuilds
@@ -78,10 +94,12 @@ Presenter::changeLayerProperties(
   layer_props_.drawable_height = height;
   layer_props_.drawable_width = width;
   colorspace_ = colorspace;
-  if (should_invalidated)
+  if (should_invalidated) {
     pso_valid.clear(); // defer changes
-  else
+  } else {
+    waitForAsyncPresents();
     layer_.setProps(layer_props_);
+  }
   return should_invalidated;
 }
 
@@ -124,6 +142,7 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
       gamma_lut_rgba_[i * 4 + 3] = 1.0f;
     }
     // Deferred pairs retain their LUT version; a new ramp must not mutate it.
+    waitForAsyncPresents();
     WMTTextureInfo lut_info{};
     lut_info.type = WMTTextureType2D; lut_info.pixel_format = WMTPixelFormatRGBA32Float;
     lut_info.usage = WMTTextureUsageShaderRead; lut_info.options = WMTResourceStorageModeShared;
@@ -159,6 +178,7 @@ Presenter::synchronizeLayerProperties() {
                                                    : nullptr;
   if (unlikely(!pso_valid.test_and_set())) {
     frame_presented_.wait(frame_requested_);
+    waitForAsyncPresents();
     buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
     layer_.setProps(layer_props_);
     layer_.setColorSpace(final_colorspace);
@@ -265,6 +285,152 @@ Presenter::encodeCommands(
     metadata, wait_fences, update_fences);
 
   return drawable;
+}
+
+void
+Presenter::recycleSnapshotLocked(WMT::Reference<WMT::Texture> &&tex) {
+  if (tex && tex.width() == snapshot_width_ && tex.height() == snapshot_height_ &&
+      tex.pixelFormat() == snapshot_format_ && snapshot_pool_.size() < 6) {
+    snapshot_pool_.push_back(std::move(tex));
+  }
+}
+
+WMT::Reference<WMT::Texture>
+Presenter::acquireAsyncSnapshot(WMT::Texture backbuffer) {
+  const uint64_t width = backbuffer.width();
+  const uint64_t height = backbuffer.height();
+  const uint64_t depth = backbuffer.depth();
+  const WMTPixelFormat format = backbuffer.pixelFormat();
+  if (!width || !height || depth != 1 || format == WMTPixelFormatInvalid)
+    return {};
+
+  std::lock_guard lock(async_mutex_);
+  if (async_stopping_)
+    return {};
+  if (!present_queue_)
+    present_queue_ = device_.newCommandQueue(4);
+  if (!async_present_thread_.joinable())
+    async_present_thread_ = std::thread([this]() { asyncPresentLoop(); });
+
+  if (snapshot_width_ != width || snapshot_height_ != height || snapshot_format_ != format) {
+    snapshot_pool_.clear();
+    snapshot_width_ = width;
+    snapshot_height_ = height;
+    snapshot_format_ = format;
+  }
+
+  WMT::Reference<WMT::Texture> snapshot;
+  if (!snapshot_pool_.empty()) {
+    snapshot = std::move(snapshot_pool_.back());
+    snapshot_pool_.pop_back();
+  } else {
+    WMTTextureInfo info{};
+    info.type = WMTTextureType2D;
+    info.pixel_format = format;
+    info.usage = WMTTextureUsageShaderRead;
+    info.options = WMTResourceStorageModePrivate;
+    info.width = width;
+    info.height = height;
+    info.depth = 1;
+    info.mipmap_level_count = 1;
+    info.sample_count = 1;
+    info.array_length = 1;
+    snapshot = device_.newTexture(info);
+  }
+  if (snapshot)
+    ++async_present_outstanding_;
+  return snapshot;
+}
+
+void
+Presenter::submitAsyncPresent(
+    WMT::Reference<WMT::Texture> snapshot, DXMTPresentMetadata metadata, double after, uint64_t frame_id
+) {
+  {
+    std::lock_guard lock(async_mutex_);
+    if (pending_present_.has_value()) {
+      recycleSnapshotLocked(std::move(pending_present_->snapshot));
+      if (async_present_outstanding_ > 0)
+        --async_present_outstanding_;
+    }
+    if (async_stopping_) {
+      recycleSnapshotLocked(std::move(snapshot));
+      if (async_present_outstanding_ > 0)
+        --async_present_outstanding_;
+    } else {
+      pending_present_ = AsyncPresentJob{std::move(snapshot), metadata, after, frame_id};
+    }
+  }
+  async_cv_.notify_all();
+}
+
+void
+Presenter::cancelAsyncPresent(WMT::Reference<WMT::Texture> snapshot) {
+  {
+    std::lock_guard lock(async_mutex_);
+    recycleSnapshotLocked(std::move(snapshot));
+    if (async_present_outstanding_ > 0)
+      --async_present_outstanding_;
+  }
+  async_cv_.notify_all();
+}
+
+void
+Presenter::waitForAsyncPresents() {
+  std::unique_lock lock(async_mutex_);
+  async_cv_.wait(lock, [&] {
+    return !present_active_ && !pending_present_.has_value() && async_present_outstanding_ == 0;
+  });
+}
+
+void
+Presenter::asyncPresentLoop() {
+  env::setThreadName("dxmt-present-thread");
+  while (true) {
+    AsyncPresentJob job;
+    {
+      std::unique_lock lock(async_mutex_);
+      async_cv_.wait(lock, [&] { return async_stopping_ || pending_present_.has_value(); });
+      if (async_stopping_ && !pending_present_.has_value())
+        break;
+      job = std::move(*pending_present_);
+      pending_present_.reset();
+      present_active_ = true;
+    }
+
+    WMT::Reference<WMT::CommandBuffer> conversion_cmdbuf;
+    {
+      auto pool = WMT::MakeAutoreleasePool();
+      auto drawable = layer_.nextDrawable();
+      if (!drawable) {
+        noteMissingDrawable();
+      } else {
+#ifdef __APPLE__
+        observe(drawable, job.frame_id);
+#endif
+        conversion_cmdbuf = present_queue_.commandBuffer();
+        encodeConversion(
+            conversion_cmdbuf, drawable, job.snapshot, gamma_lut_texture_, present_blit_, present_scale_, job.metadata,
+            [](auto) {}, [](auto) {}
+        );
+        if (job.after > 0)
+          conversion_cmdbuf.presentDrawableAfterMinimumDuration(drawable, job.after);
+        else
+          conversion_cmdbuf.presentDrawable(drawable);
+        conversion_cmdbuf.commit();
+      }
+    }
+    if (conversion_cmdbuf)
+      conversion_cmdbuf.waitUntilCompleted();
+    {
+      std::lock_guard lock(async_mutex_);
+      recycleSnapshotLocked(std::move(job.snapshot));
+      present_active_ = false;
+      if (async_present_outstanding_ > 0)
+        --async_present_outstanding_;
+    }
+    async_cv_.notify_all();
+  }
 }
 
 void

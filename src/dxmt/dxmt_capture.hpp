@@ -14,6 +14,7 @@ public:
   NextAction getNextAction(uint64_t frame);
   void scheduleNextFrameCapture(uint64_t next = 0);
   bool shouldCaptureNextFrame();
+  bool isCapturing() const { return state == State::Capturing || state == State::WillCapture; }
 
   /* Metal capture requested for this process (MTL_CAPTURE_ENABLED=1 and
      DXMT_CAPTURE_EXECUTABLE matches); also gates debug labels */

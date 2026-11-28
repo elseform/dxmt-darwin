@@ -535,6 +535,35 @@ ArgumentEncodingContext::resolveTexture(
 };
 
 void
+ArgumentEncodingContext::discardLastRenderAttachment(
+    const Rc<Texture> &texture, uint64_t viewId, bool is_dsv, uint8_t planar_flags
+) {
+  if (encoder_current || !encoder_last || encoder_last->type != EncoderType::Render || !texture)
+    return;
+  auto allocation = texture->current();
+  if (!allocation)
+    return;
+  auto *render = static_cast<RenderEncoderData *>(encoder_last);
+  auto matches = [&](const TextureViewRef &attachment) {
+    return attachment && attachment->allocation == allocation && attachment->key == viewId;
+  };
+  if (is_dsv) {
+    if ((planar_flags & 1) && !(render->dsv_readonly_flags & 1) &&
+        render->depth.store_action == WMTStoreActionStore && matches(render->depth.attachment))
+      render->depth.store_action = WMTStoreActionDontCare;
+    if ((planar_flags & 2) && !(render->dsv_readonly_flags & 2) &&
+        render->stencil.store_action == WMTStoreActionStore && matches(render->stencil.attachment))
+      render->stencil.store_action = WMTStoreActionDontCare;
+    return;
+  }
+  for (unsigned i = 0; i < render->render_target_count; i++) {
+    auto &color = render->colors[i];
+    if (color.store_action == WMTStoreActionStore && !color.resolve_attachment && matches(color.attachment))
+      color.store_action = WMTStoreActionDontCare;
+  }
+}
+
+void
 ArgumentEncodingContext::present(Rc<Texture> &texture, Rc<Presenter> &presenter, double after, DXMTPresentMetadata metadata
 #ifdef __APPLE__
   , std::shared_ptr<FrameGenerationPresent> pair
@@ -1251,21 +1280,41 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
       } else
 #endif
       {
-        auto drawable = data->presenter->encodeCommands(
-            cmdbuf, data->backbuffer, data->metadata,
-            [&](WMT::RenderCommandEncoder encoder) {
-              data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-            },
-            [&](WMT::RenderCommandEncoder encoder) {
-              data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-            }
-        );
-        if (drawable) {
+        WMT::Reference<WMT::Texture> async_snapshot;
+        if (!capture_active_ && data->presenter->canAsyncPresent())
+          async_snapshot = data->presenter->acquireAsyncSnapshot(data->backbuffer);
+        if (async_snapshot) {
+          auto encoder = cmdbuf.blitCommandEncoder();
+          encoder.setLabel(WMT::String::string("PresentSnapshot", WMTUTF8StringEncoding));
+          data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
+          struct wmtcmd_blit_copy_texture copy_cmd;
+          copy_cmd.type = WMTBlitCommandCopyTexture;
+          copy_cmd.next.set(nullptr);
+          copy_cmd.src = data->backbuffer.handle;
+          copy_cmd.dst = async_snapshot.handle;
+          encoder.encodeCommands((const wmtcmd_blit_nop *)&copy_cmd);
+          data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
+          encoder.endEncoding();
+          async_present_.emplace(
+              data->presenter, std::move(async_snapshot), data->metadata, data->after, currentFrameId()
+          );
+        } else {
+          auto drawable = data->presenter->encodeCommands(
+              cmdbuf, data->backbuffer, data->metadata,
+              [&](WMT::RenderCommandEncoder encoder) {
+                data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
+              },
+              [&](WMT::RenderCommandEncoder encoder) {
+                data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
+              }
+          );
+          if (drawable) {
 #ifdef __APPLE__
-          data->presenter->observe(drawable, currentFrameId());
+            data->presenter->observe(drawable, currentFrameId());
 #endif
-          if (data->after > 0) cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-          else cmdbuf.presentDrawable(drawable);
+            if (data->after > 0) cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
+            else cmdbuf.presentDrawable(drawable);
+          }
         }
       }
       currentFrameStatistics().drawable_blocking_interval += (clock::now() - t0);
